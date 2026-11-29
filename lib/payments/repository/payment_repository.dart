@@ -28,6 +28,32 @@ class PaymentRepository {
   }
 
   // ------------------------------------------------------------
+  // Fetch the payments of one unit (filters archived/deleted).
+  // Add ".indexOn": ["unitId"] to the Payments rules so the filter runs on
+  // the server instead of downloading every payment.
+  // ------------------------------------------------------------
+  Future<List<PaymentModel>> fetchPaymentsForUnit(
+      String orgId, String unitId) async {
+    final snapshot = await _db
+        .child("orgs/$orgId/Payments")
+        .orderByChild("unitId")
+        .equalTo(unitId)
+        .get();
+    if (!snapshot.exists) return [];
+
+    return snapshot.children
+        .map((child) {
+      final map = Map<String, dynamic>.from(child.value as Map);
+      return PaymentModel.fromMap(child.key!, map);
+    })
+        .where((p) =>
+    p.isDeleted != true &&
+        p.status != "archived" &&
+        p.status != "deleted")
+        .toList();
+  }
+
+  // ------------------------------------------------------------
   // Create payment
   // ------------------------------------------------------------
   Future<String> createPayment(PaymentModel payment) async {

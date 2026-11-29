@@ -46,8 +46,10 @@ class ProfileController extends ChangeNotifier {
   }
 
   // CLEAN LOGOUT — NO notifyListeners, NO context
+  /// Signs out of Firebase. The session is cleared by the caller after it has
+  /// navigated to the login screen.
   Future<bool> signOut() async {
-    await authService.signOut();
+    await authService.signOutKeepSession();
 
     return true;
   }

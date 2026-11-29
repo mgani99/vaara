@@ -48,6 +48,14 @@ class VerifyEmailController extends ChangeNotifier {
   }
 
   // ------------------------------------------------------------
+  // Leave this screen: sign out the not-yet-verified account so the login
+  // screen starts clean (and the person can use a different email).
+  // ------------------------------------------------------------
+  Future<void> signOut() async {
+    await _auth.signOut();
+  }
+
+  // ------------------------------------------------------------
   // Complete enrollment after email verification
   // ------------------------------------------------------------
   Future<void> completeEnrollment(

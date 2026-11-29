@@ -11,11 +11,23 @@ class OrgUserRepository {
   final DatabaseReference _orgRef = FirebaseDatabase.instance.ref('orgs');
   final DatabaseReference _userOrgsRef = FirebaseDatabase.instance.ref('userOrgs');
 
-  Future<OrgUser?> getOrgUser(String orgId, String userId) async {
+  /// A member whose access was switched off is treated as "not a member" so
+  /// they cannot load the organization. The Team & Access screen passes
+  /// [includeInactive] to manage them.
+  Future<OrgUser?> getOrgUser(String orgId, String userId,
+      {bool includeInactive = false}) async {
     final snap = await _ref.child(orgId).child(userId).get();
     if (!snap.exists) return null;
     final map = Map<String, dynamic>.from(snap.value as Map);
-    return OrgUser.fromMap(orgId, userId, map);
+    final u = OrgUser.fromMap(orgId, userId, map);
+    if (!u.isActive && !includeInactive) return null;
+    return u;
+  }
+
+  /// Removes the person from the organization (their account stays).
+  Future<void> removeMember(String orgId, String userId) async {
+    await _ref.child(orgId).child(userId).remove();
+    await _userOrgsRef.child(userId).child(orgId).remove();
   }
 
   Future<void> addOrgUser({
@@ -96,6 +108,8 @@ class OrgUserRepository {
 
       if (orgSnap.exists && orgSnap.value is Map) {
         final data = Map<String, dynamic>.from(orgSnap.value as Map);
+        // The node key is the real id, whatever the stored field says.
+        data['orgId'] = orgId;
         orgs.add(data);
       }
     }
@@ -112,7 +126,8 @@ class OrgUserRepository {
       final child = orgSnap.child(userId);
       if (child.exists) {
         final map = Map<String, dynamic>.from(child.value as Map);
-        out.add(OrgUser.fromMap(orgId, userId, map));
+        final m = OrgUser.fromMap(orgId, userId, map);
+        if (m.isActive) out.add(m);
       }
     }
     return out;

@@ -29,25 +29,46 @@ class TransactionRepository {
     required String orgId,
     required double amount,
     required DateTime transactionDate,
-    required String category,
-    required String type,
-    required String plaidTransactionId,
+    required String bucket, // income | expense | debt
+    required String category, // e.g. Rent, Maintenance
+    required TransactionSource source,
+    required String createdBy,
+    String? subcategory,
+    String? paymentId,
+    String? paymentOrigin,
+    List<PaymentAllocation> allocations = const [],
+    List<TransactionSplit> splits = const [],
+    String? sourceTransactionId,
+    String? propertyId,
+    String? unitId,
+    String? tenantId,
+    String? note,
+    bool isCash = false,
   }) async {
-    final ref =
-    db.child(_path(orgId)).push();
+    final ref = db.child(_path(orgId)).push();
 
     final id = ref.key!;
 
-    final transaction =
-    ReappTransaction(
+    final transaction = ReappTransaction(
       id: id,
       amount: amount,
-      transactionDate:
-      transactionDate,
+      transactionDate: transactionDate,
+      bucket: bucket,
       category: category,
-      type: type,
-      plaidTransactionId:
-      plaidTransactionId,
+      subcategory: subcategory,
+      paymentId: paymentId,
+      paymentOrigin: paymentOrigin,
+      allocations: allocations,
+      splits: splits,
+      source: source,
+      sourceTransactionId: sourceTransactionId,
+      propertyId: propertyId,
+      unitId: unitId,
+      tenantId: tenantId,
+      createdAt: DateTime.now(),
+      createdBy: createdBy,
+      note: note,
+      isCash: isCash,
     );
 
     await ref.set(
@@ -120,14 +141,47 @@ class TransactionRepository {
     return results;
   }
 
+  /// Records dated from [from] to [to] (inclusive). Uses a range query on
+  /// `transactionDate`, so only that slice is downloaded, not the whole
+  /// history. Needs `".indexOn": ["transactionDate"]` on this node in the
+  /// database rules (see database.rules.snippet.json).
+  Future<List<ReappTransaction>> getTransactionsInRange({
+    required String orgId,
+    required DateTime from,
+    required DateTime to,
+  }) async {
+    final snapshot = await db
+        .child(_path(orgId))
+        .orderByChild('transactionDate')
+        .startAt(from.toIso8601String())
+        .endAt(to.toIso8601String())
+        .get();
+
+    if (!snapshot.exists) return [];
+
+    final results = <ReappTransaction>[];
+    for (final child in snapshot.children) {
+      final value = child.value;
+      if (value is! Map) continue;
+      results.add(
+        ReappTransaction.fromMap(Map<String, dynamic>.from(value)),
+      );
+    }
+
+    results.sort((a, b) => b.transactionDate.compareTo(a.transactionDate));
+    return results;
+  }
+
   Future<List<ReappTransaction>>
   getTransactionsForMonth({
     required String orgId,
     required DateTime month,
   }) async {
-    final all =
-    await getAllTransactions(
+    final all = await getTransactionsInRange(
       orgId: orgId,
+      from: DateTime(month.year, month.month, 1),
+      to: DateTime(month.year, month.month + 1, 1)
+          .subtract(const Duration(milliseconds: 1)),
     );
 
     return all.where((tx) {
@@ -158,9 +212,9 @@ class TransactionRepository {
   }
 
   Future<List<ReappTransaction>>
-  getTransactionsByType({
+  getTransactionsBySource({
     required String orgId,
-    required String type,
+    required TransactionSource source,
     required DateTime month,
   }) async {
     final monthly =
@@ -170,8 +224,7 @@ class TransactionRepository {
     );
 
     return monthly.where((tx) {
-      return tx.type.toLowerCase() ==
-          type.toLowerCase();
+      return tx.source == source;
     }).toList();
   }
 
@@ -188,8 +241,9 @@ class TransactionRepository {
     try {
       return transactions.firstWhere(
             (tx) =>
-        tx.plaidTransactionId ==
-            plaidTransactionId,
+        tx.source == TransactionSource.plaid &&
+            tx.sourceTransactionId ==
+                plaidTransactionId,
       );
     } catch (_) {
       return null;
@@ -211,6 +265,24 @@ class TransactionRepository {
     return tx != null;
   }
 
+  Future<List<ReappTransaction>>
+  getTransactionsByBucket({
+    required String orgId,
+    required String bucket,
+    required DateTime month,
+  }) async {
+    final monthly =
+    await getTransactionsForMonth(
+      orgId: orgId,
+      month: month,
+    );
+
+    return monthly.where((tx) {
+      return tx.bucket.toLowerCase() ==
+          bucket.toLowerCase();
+    }).toList();
+  }
+
   // ==========================================================
   // UPDATE
   // ==========================================================
@@ -226,6 +298,71 @@ class TransactionRepository {
         .update(
       transaction.toMap(),
     );
+  }
+
+  /// Changes the bucket / category / subcategory of a categorized
+  /// transaction (a null subcategory clears it).
+  Future<void> updateCategorization({
+    required String orgId,
+    required String transactionId,
+    required String bucket,
+    required String category,
+    String? subcategory,
+    String? propertyId,
+    String? unitId,
+    String? tenantId,
+    String? paymentId,
+    String? paymentOrigin,
+    List<PaymentAllocation> allocations = const [],
+    List<TransactionSplit> splits = const [],
+  }) async {
+    // A null value removes that field, so every call states the full picture.
+    await db
+        .child(
+      '${_path(orgId)}/$transactionId',
+    )
+        .update({
+      'bucket': bucket,
+      'category': category,
+      'subcategory': subcategory,
+      'propertyId': propertyId,
+      'unitId': unitId,
+      'tenantId': tenantId,
+      'paymentId': paymentId,
+      'paymentOrigin': paymentOrigin,
+      'allocations': allocations.isEmpty
+          ? null
+          : [for (final a in allocations) a.toMap()],
+      'splits': splits.isEmpty ? null : [for (final s in splits) s.toMap()],
+      'reviewReason': null,
+    });
+  }
+
+  /// A pending bank transaction posted under a new id. Points the record at
+  /// the posted id (and its final amount) so the category carries over. The
+  /// old id is kept in `previousSourceTransactionId` for the audit trail.
+  Future<void> relinkBankSource({
+    required String orgId,
+    required String recordId,
+    required String previousSourceId,
+    required String newSourceId,
+    double? newAmount,
+    String? reviewReason,
+  }) async {
+    await db.child('${_path(orgId)}/$recordId').update({
+      'sourceTransactionId': newSourceId,
+      'previousSourceTransactionId': previousSourceId,
+      if (newAmount != null) 'amount': newAmount,
+      if (reviewReason != null) 'reviewReason': reviewReason,
+    });
+  }
+
+  /// The person checked a changed amount: clear the review flag.
+  Future<void> confirmReview({
+    required String orgId,
+    required String recordId,
+  }) async {
+    await db.child('${_path(orgId)}/$recordId').update({'reviewReason': null});
   }
 
   Future<void> updateCategory({
@@ -285,9 +422,9 @@ class TransactionRepository {
     required DateTime month,
   }) async {
     final txs =
-    await getTransactionsByCategory(
+    await getTransactionsByBucket(
       orgId: orgId,
-      category: 'income',
+      bucket: 'income',
       month: month,
     );
 
@@ -303,9 +440,9 @@ class TransactionRepository {
     required DateTime month,
   }) async {
     final txs =
-    await getTransactionsByCategory(
+    await getTransactionsByBucket(
       orgId: orgId,
-      category: 'expense',
+      bucket: 'expense',
       month: month,
     );
 
@@ -321,9 +458,9 @@ class TransactionRepository {
     required DateTime month,
   }) async {
     final txs =
-    await getTransactionsByCategory(
+    await getTransactionsByBucket(
       orgId: orgId,
-      category: 'debt',
+      bucket: 'debt',
       month: month,
     );
 

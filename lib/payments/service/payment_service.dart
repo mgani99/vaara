@@ -41,10 +41,29 @@ class PaymentService {
   }
 
   // ------------------------------------------------------------
+  // Remove a payment AND take its amount back out of the unit balance
+  // (deletePayment above leaves the balance untouched).
+  // ------------------------------------------------------------
+  Future<void> removePayment(PaymentModel payment) async {
+    await paymentRepo.deletePayment(payment.orgId, payment.paymentId);
+    await _updateBalance(
+      payment.copyWith(amount: 0),
+      oldAmount: payment.amount,
+    );
+  }
+
+  // ------------------------------------------------------------
   // Fetch all payments
   // ------------------------------------------------------------
   Future<List<PaymentModel>> getAllPayments(String orgId) async {
     return await paymentRepo.fetchPayments(orgId);
+  }
+
+  // ------------------------------------------------------------
+  // Fetch the payments of one unit
+  // ------------------------------------------------------------
+  Future<List<PaymentModel>> getPaymentsForUnit(String orgId, String unitId) {
+    return paymentRepo.fetchPaymentsForUnit(orgId, unitId);
   }
 
   // ------------------------------------------------------------

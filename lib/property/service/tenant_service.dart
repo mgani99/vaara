@@ -80,6 +80,110 @@ class TenantService {
 
 
 // ------------------------------------------------------------
+// APP INVITATIONS
+// ------------------------------------------------------------
+// An invitation is just a row in /invitations. Nothing is emailed: when the
+// person signs up or signs in with the same email, the app finds the row and
+// offers to join them to the unit.
+
+  /// "invited" | "joined" | "declined"
+  static String inviteStatus(Map<String, dynamic> invite) {
+    if (invite["accepted"] == true) return "joined";
+    if (invite["status"] == "Invitee Rejected") return "declined";
+    return "invited";
+  }
+
+  /// The newest tenant invitation for [email] on [unitId], or null.
+  Future<Map<String, dynamic>?> inviteFor({
+    required String orgId,
+    required String unitId,
+    required String email,
+  }) async {
+    final wanted = email.trim().toLowerCase();
+    if (wanted.isEmpty) return null;
+    final all = await inviteRepo.loadInvitationsForOrg(orgId);
+
+    Map<String, dynamic>? best;
+    for (final i in all) {
+      if (i["role"] != "tenant") continue;
+      if ((i["email"] ?? "").toString().trim().toLowerCase() != wanted) continue;
+      final md = i["metadata"];
+      if (md is! Map || md["unitId"] != unitId) continue;
+      final at = (i["createdAt"] ?? 0) as int;
+      if (best == null || at > ((best["createdAt"] ?? 0) as int)) best = i;
+    }
+    return best;
+  }
+
+  /// Status per lower-cased email for every tenant invitation on [unitId].
+  Future<Map<String, String>> inviteStatusesForUnit({
+    required String orgId,
+    required String unitId,
+  }) async {
+    final all = await inviteRepo.loadInvitationsForOrg(orgId);
+    final out = <String, int>{};
+    final status = <String, String>{};
+    for (final i in all) {
+      if (i["role"] != "tenant") continue;
+      final md = i["metadata"];
+      if (md is! Map || md["unitId"] != unitId) continue;
+      final email = (i["email"] ?? "").toString().trim().toLowerCase();
+      final at = (i["createdAt"] ?? 0) as int;
+      if (email.isEmpty || at < (out[email] ?? -1)) continue;
+      out[email] = at;
+      status[email] = inviteStatus(i);
+    }
+    return status;
+  }
+
+  /// Invites [tenant] to the app for [unitId]. Safe to call twice: a pending
+  /// or accepted invitation is reused, a declined one is replaced.
+  Future<void> inviteTenant({
+    required String orgId,
+    required TenantModel tenant,
+    required String propertyId,
+    required String unitId,
+    String? inviter,
+    String? inviterEmail,
+  }) async {
+    final email = tenant.email.trim().toLowerCase();
+    if (email.isEmpty) {
+      throw ArgumentError("This tenant has no email address.");
+    }
+    final existing =
+        await inviteFor(orgId: orgId, unitId: unitId, email: email);
+    if (existing != null) {
+      if (inviteStatus(existing) != "declined") return;
+      await inviteRepo.deleteInvitation(existing["inviteId"]);
+    }
+    await inviteRepo.createInvitation(
+      orgId: orgId,
+      email: email,
+      role: "tenant",
+      inviter: inviter,
+      inviterEmail: inviterEmail,
+      metadata: {
+        "propertyId": propertyId,
+        "unitId": unitId,
+        "tenantId": tenant.tenantId,
+        "invitedName": tenant.name,
+      },
+    );
+  }
+
+  /// Withdraws a pending (or declined) invitation. A joined one is left alone.
+  Future<void> cancelInvite({
+    required String orgId,
+    required String unitId,
+    required String email,
+  }) async {
+    final existing =
+        await inviteFor(orgId: orgId, unitId: unitId, email: email);
+    if (existing == null || inviteStatus(existing) == "joined") return;
+    await inviteRepo.deleteInvitation(existing["inviteId"]);
+  }
+
+// ------------------------------------------------------------
 // SOFT DELETE TENANT
 // ------------------------------------------------------------
   Future<void> softDeleteTenant(TenantModel tenant) {

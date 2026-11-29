@@ -140,6 +140,24 @@ class VerifyEmailScreen extends StatelessWidget {
                     ),
 
                     // ------------------------------------------------------------
+                    // BACK TO LOGIN
+                    // ------------------------------------------------------------
+                    TextButton.icon(
+                      onPressed: state is VerifyEmailChecking
+                          ? null
+                          : () async {
+                              final navigator = Navigator.of(context);
+                              await controller.signOut();
+                              navigator.pushNamedAndRemoveUntil(
+                                logInScreenRoute,
+                                (route) => false,
+                              );
+                            },
+                      icon: const Icon(Icons.arrow_back, size: 18),
+                      label: const Text("Back to login"),
+                    ),
+
+                    // ------------------------------------------------------------
                     // NOT VERIFIED MESSAGE
                     // ------------------------------------------------------------
                     if (state is VerifyEmailNotVerified) ...[

@@ -22,14 +22,18 @@ class _SettingsSectionState extends State<SettingsSection> {
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      margin: const EdgeInsets.symmetric(vertical: 8, horizontal: 4),
-      decoration: BoxDecoration(
+    // A Material (not a decorated Container) so the tiles inside can paint
+    // their background and ink splashes.
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 4),
+      child: Material(
         color: Colors.white,
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: Colors.black.withOpacity(0.2)),
-      ),
-      child: ExpansionTile(
+        clipBehavior: Clip.antiAlias,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(8),
+          side: BorderSide(color: Colors.black.withOpacity(0.2)),
+        ),
+        child: ExpansionTile(
         tilePadding: const EdgeInsets.symmetric(horizontal: 16),
         childrenPadding: const EdgeInsets.only(bottom: 8),
         leading: Icon(widget.icon, color: Colors.grey),
@@ -43,6 +47,7 @@ class _SettingsSectionState extends State<SettingsSection> {
         initiallyExpanded: expanded,
         onExpansionChanged: (v) => setState(() => expanded = v),
         children: widget.items,
+        ),
       ),
     );
   }

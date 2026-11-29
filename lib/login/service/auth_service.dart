@@ -104,6 +104,10 @@ class AuthService {
   // LOGIN (new flow)
   // ------------------------------------------------------------
   Future<void> login(String email, String password) async {
+    // 0. Always start from a clean session (no user, portfolio, role or cache
+    //    left over from a previous login).
+    session.clear();
+
     // 1. Firebase login
     final cred = await _auth.signInWithEmailAndPassword(
       email: email.trim(),
@@ -180,6 +184,12 @@ class AuthService {
   // ------------------------------------------------------------
   // SIGN OUT
   // ------------------------------------------------------------
+  /// Signs out of Firebase without clearing the session (so screens that are
+  /// still showing do not rebuild into a loading state mid-logout).
+  Future<void> signOutKeepSession() async {
+    await _auth.signOut();
+  }
+
   Future<void> signOut() async {
     try {
       await _auth.signOut();

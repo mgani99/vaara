@@ -1,18 +1,23 @@
 
+import 'package:my_app/team/team_access_page.dart';
+import 'dart:typed_data';
+import 'package:firebase_database/firebase_database.dart';
+import 'package:firebase_storage/firebase_storage.dart';
 import 'package:flutter/material.dart';
-import 'package:my_app/portfolio/model/linked_bank_repository.dart';
+import 'package:image/image.dart' as img;
+import 'package:image_picker/image_picker.dart';
+import 'package:my_app/theme/org_badge.dart';
 import 'package:provider/provider.dart';
-import 'dart:async';
 import 'package:my_app/session/app_data.dart';
 import 'package:my_app/session/user_role.dart';
 
+import '../../login/domain/orgUser.dart';
 import '../../login/model/invitation_repository.dart';
 import '../../login/model/org_user_repository.dart';
 import '../../property/domain/property_model.dart';
 import '../../route/route_constants.dart';
 import '../model/portfolio_repository.dart';
-import 'package:plaid_flutter/plaid_flutter.dart';
-import '../../utils/plaid_service.dart';
+import 'package:my_app/theme/app_colors.dart';
 
 
 
@@ -26,13 +31,6 @@ class PortfolioDetailsScreen extends StatefulWidget {
 }
 
 class _PortfolioDetailsScreenState extends State<PortfolioDetailsScreen> {
-  LinkTokenConfiguration? _plaidConfig;
-  bool _plaidLoading = false;
-
-  StreamSubscription<LinkEvent>? _plaidEvent;
-  StreamSubscription<LinkExit>? _plaidExit;
-  StreamSubscription<LinkSuccess>? _plaidSuccess;
-  StreamSubscription<LinkOnLoad>? _plaidLoad;
 
   PortfolioModel? portfolio;
   bool isLoading = true;
@@ -41,8 +39,14 @@ class _PortfolioDetailsScreenState extends State<PortfolioDetailsScreen> {
   // Section toggles
   bool infoOpen = true;
   bool accessOpen = false;
-  bool bankOpen = false;
   bool ownershipOpen = false;
+
+  // Ownership is edited as a draft so typing survives rebuilds and nothing
+  // is written until "Save ownership" (or the check mark) is pressed.
+  final Map<String, double> _pct = {}; // landlord userId -> draft percent
+  final Set<String> _added = {}; // owners added in this edit, still at 0%
+  final Map<String, TextEditingController> _pctCtrls = {};
+  bool _ownershipDirty = false;
 
 
   // Controllers
@@ -54,18 +58,13 @@ class _PortfolioDetailsScreenState extends State<PortfolioDetailsScreen> {
     super.initState();
     _load();
 
-    _plaidEvent = PlaidLink.onEvent.listen(_onPlaidEvent);
-    _plaidExit = PlaidLink.onExit.listen(_onPlaidExit);
-    _plaidSuccess = PlaidLink.onSuccess.listen(_onPlaidSuccess);
-    _plaidLoad = PlaidLink.onLoad.listen(_onPlaidLoad);
   }
 
   @override
   void dispose() {
-    _plaidEvent?.cancel();
-    _plaidExit?.cancel();
-    _plaidSuccess?.cancel();
-    _plaidLoad?.cancel();
+    for (final c in _pctCtrls.values) {
+      c.dispose();
+    }
     super.dispose();
   }
   Future<void> _load() async {
@@ -83,102 +82,150 @@ class _PortfolioDetailsScreenState extends State<PortfolioDetailsScreen> {
       return;
     }
 
-    Future<Map<String, List<BankAccount>>> _loadOrgBanks() async {
-      final session = context.read<AppSession>();
-      final repo = context.read<LinkedBankRepository>();
-
-      return await repo.getAllOrgBanks(session.activeOrgId!);
-    }
 
     portfolio = result;
 
     nameCtrl = TextEditingController(text: portfolio!.name);
     descCtrl = TextEditingController(text: portfolio!.description ?? "");
+    try {
+      final v = (await FirebaseDatabase.instance
+              .ref('orgs/${widget.portfolioId}/logoUrl')
+              .get())
+          .value;
+      _logoUrl = v is String ? v : '';
+    } catch (_) {}
 
     setState(() => isLoading = false);
+  }
+
+  // ---- organization logo ----
+  String _logoUrl = '';
+  bool _logoBusy = false;
+
+  /// Centre-crops to a square and shrinks to 256 px, keeping transparency.
+  Future<void> _pickLogo() async {
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      final x = await ImagePicker().pickImage(source: ImageSource.gallery);
+      if (x == null) return;
+      setState(() => _logoBusy = true);
+      final raw = await x.readAsBytes();
+      final decoded = img.decodeImage(raw);
+      if (decoded == null) throw 'That file is not a picture.';
+      final side = decoded.width < decoded.height ? decoded.width : decoded.height;
+      final square = img.copyCrop(decoded,
+          x: (decoded.width - side) ~/ 2,
+          y: (decoded.height - side) ~/ 2,
+          width: side,
+          height: side);
+      final small = side > 256 ? img.copyResize(square, width: 256, height: 256) : square;
+      final png = Uint8List.fromList(img.encodePng(small));
+      final ref = FirebaseStorage.instance
+          .ref('orgs/${widget.portfolioId}/documents/branding_logo/logo.png');
+      await ref.putData(png, SettableMetadata(contentType: 'image/png'));
+      final url = await ref.getDownloadURL();
+      await FirebaseDatabase.instance
+          .ref('orgs/${widget.portfolioId}')
+          .update({'logoUrl': url});
+      if (!mounted) return;
+      setState(() => _logoUrl = url);
+    } catch (e) {
+      messenger.showSnackBar(SnackBar(content: Text('Could not save the logo: $e')));
+    } finally {
+      if (mounted) setState(() => _logoBusy = false);
+    }
+  }
+
+  Future<void> _removeLogo() async {
+    setState(() => _logoBusy = true);
+    try {
+      await FirebaseDatabase.instance
+          .ref('orgs/${widget.portfolioId}/logoUrl')
+          .remove();
+      try {
+        await FirebaseStorage.instance
+            .ref('orgs/${widget.portfolioId}/documents/branding_logo/logo.png')
+            .delete();
+      } catch (_) {}
+      if (mounted) setState(() => _logoUrl = '');
+    } finally {
+      if (mounted) setState(() => _logoBusy = false);
+    }
+  }
+
+  Widget _logoRow() {
+    return Row(
+      children: [
+        Container(
+          width: 56,
+          height: 56,
+          decoration: BoxDecoration(
+            color: Colors.white,
+            border: Border.all(color: Colors.grey.shade300),
+            borderRadius: BorderRadius.circular(14),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: _logoUrl.isEmpty
+              ? Center(
+                  child: Text(OrgBadge.initials(nameCtrl.text),
+                      style: const TextStyle(
+                          fontSize: 20, fontWeight: FontWeight.w700, color: AppColors.primary)))
+              : Padding(
+                  padding: const EdgeInsets.all(4),
+                  child: Image.network(_logoUrl,
+                      fit: BoxFit.contain,
+                      webHtmlElementStrategy: WebHtmlElementStrategy.fallback,
+                      errorBuilder: (_, __, ___) => const Icon(Icons.broken_image_outlined)),
+                ),
+        ),
+        const SizedBox(width: 12),
+        Expanded(
+          child: _logoBusy
+              ? const Align(
+                  alignment: Alignment.centerLeft,
+                  child: SizedBox(
+                      width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2)))
+              : isReadOnly
+                  ? Text(_logoUrl.isEmpty ? 'No logo yet. Tap the pencil to add one.' : 'Shown on everyone\'s home screen',
+                      style: const TextStyle(fontSize: 12, color: Colors.black54))
+                  : Wrap(spacing: 8, children: [
+                      OutlinedButton(
+                        style: OutlinedButton.styleFrom(minimumSize: const Size(0, 36)),
+                        onPressed: _pickLogo,
+                        child: Text(_logoUrl.isEmpty ? 'Add logo' : 'Change logo'),
+                      ),
+                      if (_logoUrl.isNotEmpty)
+                        TextButton(
+                          style: TextButton.styleFrom(minimumSize: const Size(0, 36)),
+                          onPressed: _removeLogo,
+                          child: const Text('Remove'),
+                        ),
+                    ]),
+        ),
+      ],
+    );
   }
 
   Future<List<Map<String, dynamic>>> _loadInvitations(AppSession session) async {
     final repo = context.read<InvitationRepository>();
     return repo.loadInvitationsForOrg(session.activeOrgId!);
   }
-  Future<void> _startPlaidFlow() async {
-    final session = context.read<AppSession>();
-    final orgId = session.activeOrgId!;
-    final userId = session.user!.userId.toString();
-    final bankName = "primary_bank"; // or derive from portfolio
 
-    setState(() => _plaidLoading = true);
-
-    final linkToken = await PlaidService.createLinkToken(
-      orgId: orgId,
-      userId: userId,
-      bankName: bankName,
-    );
-
-    if (linkToken == null) {
-      setState(() => _plaidLoading = false);
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text("Failed to create link token")),
-      );
-      return;
-    }
-
-    final config = LinkTokenConfiguration(token: linkToken);
-    await PlaidLink.create(configuration: config);
-
-    setState(() {
-      _plaidConfig = config;
-      _plaidLoading = false;
-    });
-
-    await PlaidLink.open();
-  }
-
-  void _onPlaidSuccess(LinkSuccess event) async {
-    final session = context.read<AppSession>();
-    final orgId = session.activeOrgId!;
-    final userId = session.user!.userId.toString();
-    final bankName = "primary_bank";
-
-    final publicToken = event.publicToken;
-
-    final ok = await PlaidService.exchangePublicToken(
-      publicToken: publicToken,
-      orgId: orgId,
-      userId: userId,
-      bankName: bankName,
-    );
-
-    if (ok) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text("Bank linked successfully")),
-      );
-
-      // TODO: reload portfolio.bankAccounts from Firebase if you store them there
-      setState(() {});
-    } else {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text("Failed to save bank link")),
-      );
-    }
-  }
-
-  void _onPlaidEvent(LinkEvent event) {
-    debugPrint("Plaid event: ${event.name}, metadata: ${event.metadata.description()}");
-  }
-
-  void _onPlaidExit(LinkExit event) {
-    debugPrint("Plaid exit: ${event.error?.description()}");
-  }
-
-  void _onPlaidLoad(LinkOnLoad event) {
-    debugPrint("Plaid loaded");
-  }
-
-  Future<void> _save() async {
+  Future<bool> _save() async {
     final session = context.read<AppSession>();
     final repo = context.read<PortfolioRepository>();
+
+    // Ownership first: if it does not add up, change nothing.
+    if (_ownershipDirty) {
+      if (!_ownershipValid) {
+        setState(() => ownershipOpen = true);
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Ownership must add up to 100%.')),
+        );
+        return false;
+      }
+      await _saveOwnership(session);
+    }
 
     final updated = portfolio!.copyWith(
       name: nameCtrl.text.trim(),
@@ -186,13 +233,18 @@ class _PortfolioDetailsScreenState extends State<PortfolioDetailsScreen> {
     );
 
 
-    await repo.updatePortfolio(session.activeOrgId!, updated);
+    // Save into THIS portfolio, not whichever one is active: you can open
+    // the settings of a portfolio that is not the active one.
+    await repo.updatePortfolio(widget.portfolioId, updated);
 
     // ⭐ Update session so HomeDashboard refreshes the portfolio card
-    session.updateOrganizationName(session.activeOrgId!, updated.name);
-    session.setActiveOrgName(updated.name);
+    session.updateOrganizationName(widget.portfolioId, updated.name);
+    if (session.activeOrgId == widget.portfolioId) {
+      session.setActiveOrgName(updated.name);
+    }
 
     setState(() => portfolio = updated);
+    return true;
   }
 
 
@@ -203,7 +255,7 @@ class _PortfolioDetailsScreenState extends State<PortfolioDetailsScreen> {
     final repo = PortfolioRepository();
 
     await repo.updatePortfolio(
-      session.activeOrgId!,
+      widget.portfolioId,
       portfolio!.copyWith(status: "deleted"),
     );
 
@@ -256,7 +308,8 @@ class _PortfolioDetailsScreenState extends State<PortfolioDetailsScreen> {
             icon: Icon(isReadOnly ? Icons.edit : Icons.check),
             onPressed: () async {
               if (!isReadOnly) {
-                await _save();
+                final ok = await _save();
+                if (!ok || !mounted) return;
               }
               setState(() => isReadOnly = !isReadOnly);
             },
@@ -279,9 +332,6 @@ class _PortfolioDetailsScreenState extends State<PortfolioDetailsScreen> {
           ),
 
 
-          _section("Bank Link", Icons.account_balance, bankOpen, () {
-            setState(() => bankOpen = !bankOpen);
-          }, _bankSection()),
 
 
           const SizedBox(height: 20),
@@ -310,74 +360,272 @@ class _PortfolioDetailsScreenState extends State<PortfolioDetailsScreen> {
     );
   }
 
-  Widget _ownershipSection(AppSession session) {
+  // ============================================================
+  // OWNERSHIP
+  // ============================================================
+  static const _eps = 0.005;
+
+  List<OrgUser> _landlords(AppSession session) => session.orgUsersCache.values
+      .where((u) => u.roles.containsKey("landlord"))
+      .toList();
+
+  /// Draft values follow the saved ones until the person starts editing.
+  void _syncDraft(List<OrgUser> landlords) {
+    if (_ownershipDirty) return;
+    _pct
+      ..clear()
+      ..addEntries(landlords.map((u) => MapEntry(u.userId, u.ownershipPercent)));
+    _added.clear();
+    for (final u in landlords) {
+      final c = _pctCtrls[u.userId];
+      if (c != null) c.text = _fmt(u.ownershipPercent);
+    }
+  }
+
+  String _fmt(double v) =>
+      v == v.roundToDouble() ? v.toStringAsFixed(0) : v.toStringAsFixed(2);
+
+  double get _total => _pct.values.fold<double>(0, (a, b) => a + b);
+
+  bool get _ownershipValid => (_total - 100).abs() < _eps;
+
+  bool _isOwner(String id) => (_pct[id] ?? 0) > 0 || _added.contains(id);
+
+  TextEditingController _ctrlFor(String id) => _pctCtrls.putIfAbsent(
+      id, () => TextEditingController(text: _fmt(_pct[id] ?? 0)));
+
+  void _setPct(String id, double v) {
+    setState(() {
+      _pct[id] = v < 0 ? 0 : v;
+      _ownershipDirty = true;
+    });
+  }
+
+  void _removeOwner(String id) {
+    setState(() {
+      _pct[id] = 0;
+      _added.remove(id);
+      _ctrlFor(id).text = '0';
+      _ownershipDirty = true;
+    });
+  }
+
+  void _addOwner(String id) {
+    setState(() {
+      _added.add(id);
+      _pct[id] = _pct[id] ?? 0;
+      _ctrlFor(id).text = _fmt(_pct[id] ?? 0);
+      _ownershipDirty = true;
+    });
+  }
+
+  void _splitEvenly(List<OrgUser> landlords) {
+    final ids = landlords.map((u) => u.userId).where(_isOwner).toList();
+    if (ids.isEmpty) return;
+    // Whole-cent shares; the first owner absorbs the rounding.
+    final share = (10000 / ids.length).floor() / 100.0;
+    final first = double.parse((100 - share * (ids.length - 1)).toStringAsFixed(2));
+    setState(() {
+      for (var i = 0; i < ids.length; i++) {
+        final v = i == 0 ? first : share;
+        _pct[ids[i]] = v;
+        _ctrlFor(ids[i]).text = _fmt(v);
+      }
+      _ownershipDirty = true;
+    });
+  }
+
+  Future<void> _saveOwnership(AppSession session) async {
     final orgRepo = context.read<OrgUserRepository>();
+    for (final u in _landlords(session)) {
+      final want = double.parse((_pct[u.userId] ?? u.ownershipPercent).toStringAsFixed(2));
+      if ((want - u.ownershipPercent).abs() < _eps) continue;
+      final updated = u.copyWith(ownershipPercent: want);
+      await orgRepo.updateOrgUser(updated);
+      session.orgUsersCache[u.userId] = updated;
+    }
+    if (!mounted) return;
+    setState(() {
+      _ownershipDirty = false;
+      _added.clear();
+    });
+  }
 
-    // Filter only landlords
-    final landlords = session.orgUsersCache.values.where((u) {
-      return u.roles.containsKey("landlord");
-    }).toList();
+  Future<void> _onSaveOwnershipPressed(AppSession session) async {
+    if (!_ownershipValid) return;
+    await _saveOwnership(session);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+        .showSnackBar(const SnackBar(content: Text('Ownership saved.')));
+  }
 
+  Widget _ownershipSection(AppSession session) {
+    final landlords = _landlords(session);
     if (landlords.isEmpty) {
       return const Text("No landlords assigned.");
     }
+    _syncDraft(landlords);
+
+    final owners = landlords.where((u) => _isOwner(u.userId)).toList();
+    final others = landlords.where((u) => !_isOwner(u.userId)).toList();
+    final total = _total;
+    final ok = _ownershipValid;
+    final over = total > 100 + _eps;
+    final color = ok
+        ? Colors.green.shade700
+        : over
+            ? Colors.red.shade700
+            : Colors.orange.shade800;
+    String nameOf(OrgUser u) =>
+        session.userCache[u.userId]?.fullName ?? "Unknown User";
 
     return Column(
-      children: landlords.map((u) {
-        final profile = session.userCache[u.userId];
-        final name = profile?.fullName ?? "Unknown User";
-
-        final ctrl = TextEditingController(
-          text: u.ownershipPercent.toString(),   // ⭐ FIXED
-        );
-
-        return Container(
-          margin: const EdgeInsets.only(bottom: 10),
-          padding: const EdgeInsets.all(10),
-          decoration: BoxDecoration(
-            color: Colors.grey.shade100,
-            borderRadius: BorderRadius.circular(6),
-            border: Border.all(color: Colors.grey.shade300),
-          ),
-          child: Row(
-            children: [
-              Expanded(
-                flex: 2,
-                child: Text(name),
-              ),
-
-              Expanded(
-                flex: 1,
-                child: TextField(
-                  controller: ctrl,
-                  readOnly: isReadOnly,
-                  keyboardType: TextInputType.number,
-                  decoration: const InputDecoration(
-                    isDense: true,
-                    border: OutlineInputBorder(),
-                    contentPadding: EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-                  ),
-                  onSubmitted: isReadOnly
-                      ? null
-                      : (value) async {
-                    final percent = double.tryParse(value) ?? 0.0;
-
-                    final updated = u.copyWith(
-                      ownershipPercent: percent,
-                    );
-
-                    await orgRepo.updateOrgUser(updated);
-
-                    setState(() {
-                      session.orgUsersCache[u.userId] = updated;
-                    });
-                  },
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        // ---- total bar
+        Row(
+          children: [
+            Expanded(
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(4),
+                child: LinearProgressIndicator(
+                  value: (total / 100).clamp(0.0, 1.0),
+                  minHeight: 8,
+                  backgroundColor: Colors.grey.shade200,
+                  valueColor: AlwaysStoppedAnimation(color),
                 ),
+              ),
+            ),
+            const SizedBox(width: 10),
+            Text(
+              '${_fmt(total)}%',
+              style: TextStyle(fontWeight: FontWeight.w700, color: color),
+            ),
+          ],
+        ),
+        const SizedBox(height: 4),
+        Text(
+          ok
+              ? 'Ownership adds up to 100%.'
+              : over
+                  ? 'Over by ${_fmt(total - 100)}%. Lower a share to continue.'
+                  : '${_fmt(100 - total)}% is not assigned yet. Shares must total 100%.',
+          style: TextStyle(fontSize: 12, color: color),
+        ),
+        const SizedBox(height: 12),
+
+        // ---- owners
+        if (owners.isEmpty)
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 8),
+            child: Text('No owners have a share yet.'),
+          ),
+        for (final u in owners)
+          Container(
+            margin: const EdgeInsets.only(bottom: 8),
+            padding: const EdgeInsets.fromLTRB(10, 8, 6, 8),
+            decoration: BoxDecoration(
+              color: Colors.grey.shade50,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: Colors.grey.shade300),
+            ),
+            child: Row(
+              children: [
+                CircleAvatar(
+                  radius: 16,
+                  backgroundColor: AppColors.primarySoft,
+                  child: Text(
+                    nameOf(u).trim().isEmpty ? '?' : nameOf(u).trim()[0].toUpperCase(),
+                    style: TextStyle(color: AppColors.primaryDark, fontSize: 13),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(nameOf(u),
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontWeight: FontWeight.w600)),
+                ),
+                if (isReadOnly)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: Text('${_fmt(_pct[u.userId] ?? 0)}%',
+                        style: const TextStyle(fontWeight: FontWeight.w700)),
+                  )
+                else ...[
+                  SizedBox(
+                    width: 88,
+                    child: TextField(
+                      controller: _ctrlFor(u.userId),
+                      keyboardType:
+                          const TextInputType.numberWithOptions(decimal: true),
+                      textAlign: TextAlign.right,
+                      decoration: const InputDecoration(
+                        isDense: true,
+                        suffixText: '%',
+                        border: OutlineInputBorder(),
+                        contentPadding:
+                            EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+                      ),
+                      onChanged: (v) {
+                        final n = double.tryParse(v.trim());
+                        _setPct(u.userId, n == null ? 0 : n.clamp(0, 100).toDouble());
+                      },
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'Remove ownership',
+                    icon: Icon(Icons.remove_circle_outline,
+                        color: Colors.red.shade400),
+                    onPressed: () => _removeOwner(u.userId),
+                  ),
+                ],
+              ],
+            ),
+          ),
+
+        // ---- edit actions
+        if (!isReadOnly) ...[
+          const SizedBox(height: 4),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              PopupMenuButton<String>(
+                enabled: others.isNotEmpty,
+                tooltip: others.isEmpty
+                    ? 'Invite a landlord under Access first'
+                    : 'Add owner',
+                onSelected: _addOwner,
+                itemBuilder: (_) => [
+                  for (final u in others)
+                    PopupMenuItem(value: u.userId, child: Text(nameOf(u))),
+                ],
+                child: Chip(
+                  avatar: const Icon(Icons.person_add_alt_1, size: 16),
+                  label: const Text('Add owner'),
+                  backgroundColor:
+                      others.isEmpty ? Colors.grey.shade200 : AppColors.primarySoft,
+                ),
+              ),
+              ActionChip(
+                avatar: const Icon(Icons.balance, size: 16),
+                label: const Text('Split evenly'),
+                onPressed: owners.isEmpty ? null : () => _splitEvenly(landlords),
               ),
             ],
           ),
-        );
-      }).toList(),
+          const SizedBox(height: 10),
+          SizedBox(
+            width: double.infinity,
+            child: FilledButton(
+              onPressed: _ownershipDirty && ok
+                  ? () => _onSaveOwnershipPressed(session)
+                  : null,
+              child: const Text('Save ownership'),
+            ),
+          ),
+        ],
+      ],
     );
   }
 
@@ -435,6 +683,8 @@ class _PortfolioDetailsScreenState extends State<PortfolioDetailsScreen> {
   Widget _portfolioInfo() {
     return Column(
       children: [
+        _logoRow(),
+        _divider(),
         _row("Name", nameCtrl),
         _divider(),
 
@@ -465,12 +715,12 @@ class _PortfolioDetailsScreenState extends State<PortfolioDetailsScreen> {
               enabledBorder: OutlineInputBorder(
                 borderRadius: BorderRadius.circular(2.0),
                 borderSide: BorderSide(
-                  color: isReadOnly ? Colors.grey.shade300 : Colors.blue.shade300,
+                  color: isReadOnly ? Colors.grey.shade300 : AppColors.brandLight,
                 ),
               ),
               focusedBorder: const OutlineInputBorder(
                 borderRadius: BorderRadius.zero,
-                borderSide: BorderSide(color: Colors.blue, width: 1.4),
+                borderSide: BorderSide(color: AppColors.primary, width: 1.4),
               ),
               contentPadding: const EdgeInsets.all(8),
             ),
@@ -516,9 +766,21 @@ class _PortfolioDetailsScreenState extends State<PortfolioDetailsScreen> {
                     "User Access",
                     style: TextStyle(fontWeight: FontWeight.bold),
                   ),
-                  IconButton(
-                    icon: const Icon(Icons.person_add, color: Colors.blue),
-                    onPressed: () => _showInviteDialog(session),
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      TextButton(
+                        onPressed: () => Navigator.push(
+                          context,
+                          MaterialPageRoute(builder: (_) => const TeamAccessPage()),
+                        ),
+                        child: const Text('Manage team'),
+                      ),
+                      IconButton(
+                        icon: const Icon(Icons.person_add, color: AppColors.primary),
+                        onPressed: () => _showInviteDialog(session),
+                      ),
+                    ],
                   ),
                 ],
               ),
@@ -720,347 +982,6 @@ class _PortfolioDetailsScreenState extends State<PortfolioDetailsScreen> {
       const SnackBar(content: Text("Invitation sent")),
     );
   }
-  Future<double?> _loadDailyBalance({
-    required String institutionName,
-    required String mask,
-    required String acct_id,
-  }) async {
-    final session = context.read<AppSession>();
-    final repo = context.read<LinkedBankRepository>();
-
-    final today = DateTime.now();
-    final yyyymmdd =
-        "${today.year}${today.month.toString().padLeft(2, '0')}${today.day.toString().padLeft(2, '0')}";
-    final userId = await repo.findUserIdForAccount(orgId: session.activeOrgId!,
-        institutionName: institutionName, acctId: acct_id);
-    return await repo.getDailyBalance(
-      orgId: session.activeOrgId!,
-      userId: userId!,
-      institutionName: institutionName,
-      mask: mask,
-      acct_id: acct_id,
-      dateKey: yyyymmdd,
-    );
-  }
-
-  Future<Map<String, List<BankAccount>>> _loadOrgBanks() async {
-    final session = context.read<AppSession>();
-    final repo = context.read<LinkedBankRepository>();
-
-    return await repo.getAllOrgBanks(session.activeOrgId!);
-  }
-
-  Future<double> _refreshBalance({
-    required String institutionName,
-    required String mask,
-    required String acctId
-  }) async {
-    final session = context.read<AppSession>();
-    final orgId = session.activeOrgId!;
-    final userId = session.user!.userId.toString();
-
-
-    // 1. Call backend to get balance from Plaid
-    final result = await PlaidService.getBalance(
-      orgId: orgId,
-      userId: userId,
-      institutionName: institutionName,
-      acctId: acctId,
-      mask: mask,
-    );
-    print(result);
-
-    // ⭐ Handle backend error
-    if (result["error"] != null) {
-      final errorMsg = result["error"].toString();
-
-      // Show error to user for 5 seconds
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text("Balance refresh failed: $errorMsg"),
-          duration: const Duration(seconds: 5),
-        ),
-      );
-
-      throw errorMsg; // ⭐ propagate error upward
-    }
-
-    // ⭐ Extract balance
-    final balance = result["balance"] as double;
-
-    // 2. Save to Firebase
-    final repo = context.read<LinkedBankRepository>();
-    final ownerUserId = await repo.findUserIdForAccount(
-      orgId: orgId,
-      institutionName: institutionName,
-      acctId: acctId,
-    );
-
-    await repo.saveDailyBalance(
-      orgId: orgId,
-      userId: ownerUserId!,
-      institutionName: institutionName,
-      acctId: acctId,
-      balance: balance,
-    );
-
-    return balance;
-  }
-
-
-  // ============================================================
-  // BANK LINK (Plaid)
-  // ============================================================
-  Widget _bankSection() {
-    return FutureBuilder(
-      future: _loadOrgBanks(),
-      builder: (context, snapshot) {
-        if (!snapshot.hasData) {
-          return const Text("Loading bank accounts...");
-        }
-
-        final data = snapshot.data as Map<String, List<BankAccount>>;
-
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            // ⭐ ALWAYS SHOW THIS BUTTON
-            ElevatedButton.icon(
-              icon: const Icon(Icons.account_balance),
-              label: _plaidLoading
-                  ? const SizedBox(
-                height: 16,
-                width: 16,
-                child: CircularProgressIndicator(strokeWidth: 2),
-              )
-                  : const Text("Connect Bank via Plaid"),
-              onPressed: _startPlaidFlow,
-            ),
-
-            const SizedBox(height: 12),
-
-            const Text(
-              "Linked Bank Accounts:",
-              style: TextStyle(fontWeight: FontWeight.bold),
-            ),
-            const SizedBox(height: 8),
-
-            // ⭐ If no banks → show message but KEEP the Plaid button above
-            if (data.isEmpty)
-              const Text("No bank accounts linked."),
-
-            // ⭐ Otherwise show accounts
-            ...data.entries.map((entry) {
-              final institutionName = entry.key;
-              final accounts = entry.value;
-
-              return Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Text(
-                        institutionName,
-                        style: const TextStyle(
-                          fontSize: 14,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-
-                      // 🌀 Sync Button (NEW)
-                      IconButton(
-                        icon: const Icon(Icons.sync, size: 20),
-                        tooltip: "Sync Transactions",
-                        onPressed: () async {
-                          final session = context.read<AppSession>();
-                          final orgId = session.activeOrgId!;
-
-                          // Call backend syncer for this institution
-                          await PlaidService.syncer(
-                            orgId: orgId,
-
-                          );
-
-
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(
-                                content: Text("Transactions synced"),
-                                duration: Duration(seconds: 3),
-                              ),
-                            );
-
-                        },
-                      ),
-                    ],
-                  ),
-
-                  const SizedBox(height: 6),
-
-                  ...accounts.map((acct) {
-                    return FutureBuilder(
-                      future: _loadDailyBalance(
-                        institutionName: institutionName,
-                        mask: acct.mask,
-                        acct_id: acct.accountId
-                      ),
-                      builder: (context, snap) {
-                        final balance = snap.data;
-
-                        return Container(
-                          padding: const EdgeInsets.all(10),
-                          margin: const EdgeInsets.only(bottom: 8),
-                          decoration: BoxDecoration(
-                            color: Colors.grey.shade100,
-                            borderRadius: BorderRadius.circular(8),
-                            border: Border.all(color: Colors.grey.shade300),
-                          ),
-                          child: Row(
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                            children: [
-                              Expanded(
-                                child: Text(
-                                  "${acct.name} ••••${acct.mask}",
-                                  style: const TextStyle(fontSize: 14),
-                                ),
-                              ),
-
-                              Row(
-                                mainAxisAlignment: MainAxisAlignment.end,
-                                children: [
-                                  // REFRESH BUTTON
-                                  IconButton(
-                                    icon: const Icon(Icons.refresh, color: Colors.blue),
-                                    tooltip: "Refresh Balance",
-                                    onPressed: () async {
-                                      final newBalance = await _refreshBalance(
-                                        institutionName: institutionName,
-                                        mask: acct.mask,
-                                        acctId: acct.accountId,
-                                      );
-                                      setState(() {});
-                                    },
-                                  ),
-
-                                  // ⭐ VIEW TRANSACTIONS BUTTON (NEW)
-                                  IconButton(
-                                    icon: const Icon(Icons.visibility, color: Colors.green),
-                                    tooltip: "View Today's Transactions",
-                                    onPressed: () async {
-                                      final session = context.read<AppSession>();
-                                      final repo = context.read<LinkedBankRepository>();
-
-                                      final orgId = session.activeOrgId!;
-                                      final userId = await repo.findUserIdForAccount(
-                                        orgId: orgId,
-                                        institutionName: institutionName,
-                                        acctId: acct.accountId,
-                                      );
-
-                                      final today = DateTime.now();
-                                      final dayKey =
-                                          "${today.year}${today.month.toString().padLeft(2, '0')}${today.day.toString().padLeft(2, '0')}";
-
-                                      final txList = await repo.getDailyTransactions(
-                                        orgId: orgId,
-                                        userId: userId!,
-                                        institutionName: institutionName,
-                                        accountId: acct.accountId,
-                                        dayKey: dayKey,
-                                      );
-
-                                      if (txList.isEmpty) {
-                                        ScaffoldMessenger.of(context).showSnackBar(
-                                          const SnackBar(content: Text("No transactions for today")),
-                                        );
-                                        return;
-                                      }
-
-                                      // Navigate to list of transactions
-                                      Navigator.pushNamed(
-                                        context,
-                                        bankTransactionRoute,
-                                        arguments: {
-                                          "institutionName": institutionName,
-                                          "accountId": acct.accountId,
-                                        },
-                                      );
-
-                                    },
-                                  ),
-
-                                  // DELETE BUTTON
-                                  IconButton(
-                                    icon: const Icon(Icons.delete, color: Colors.red),
-                                    tooltip: "Delete Account",
-                                    onPressed: () async {
-                                      // your delete logic
-                                    },
-                                  ),
-                                ],
-                              )
-
-                            ],
-                          ),
-                        );
-                      },
-                    );
-                  }),
-                ],
-              );
-            }),
-          ],
-        );
-      },
-    );
-  }
-
-  Future<void> _deleteAccount(String institutionName, String acctId) async {
-    final session = context.read<AppSession>();
-    final repo = context.read<LinkedBankRepository>();
-    final orgId = session.activeOrgId!;
-
-    // 1. Find which user linked this account
-    final ownerUserId = await repo.findUserIdForAccount(
-      orgId: orgId,
-      institutionName: institutionName,
-      acctId: acctId,
-    );
-
-
-    if (ownerUserId == null) {
-      print("ERROR: No user found for account $acctId");
-      return;
-    }
-
-    // 2. Delete the account under the correct user
-    await repo.deleteAccount(
-      orgId: orgId,
-      userId: ownerUserId,
-      institutionName: institutionName,
-      acctId: acctId,
-    );
-
-    // 3. Reload all banks
-    final allBanks = await _loadOrgBanks();
-    final accounts = allBanks[institutionName] ?? [];
-
-    // 4. If this user has no accounts left → disconnect bank for THIS user
-    if (accounts.isEmpty) {
-      await repo.disconnectBank(
-        orgId: orgId,
-        userId: ownerUserId,
-        institutionName: institutionName,
-      );
-    }
-
-    // 5. Refresh UI
-    setState(() {});
-  }
-
-
-
-
   // ============================================================
   // DELETE BUTTON
   // ============================================================
@@ -1129,12 +1050,12 @@ class _PortfolioDetailsScreenState extends State<PortfolioDetailsScreen> {
               enabledBorder: OutlineInputBorder(
                 borderRadius: BorderRadius.circular(2.0),
                 borderSide: BorderSide(
-                  color: isReadOnly ? Colors.grey.shade300 : Colors.blue.shade300,
+                  color: isReadOnly ? Colors.grey.shade300 : AppColors.brandLight,
                 ),
               ),
               focusedBorder: const OutlineInputBorder(
                 borderRadius: BorderRadius.zero,
-                borderSide: BorderSide(color: Colors.blue, width: 1.4),
+                borderSide: BorderSide(color: AppColors.primary, width: 1.4),
               ),
               contentPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
             ),

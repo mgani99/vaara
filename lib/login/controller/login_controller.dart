@@ -27,6 +27,10 @@ class LoginController extends ChangeNotifier {
     notifyListeners();
 
     try {
+      // 0. Start from a clean session so nothing (user, portfolio, role, cached
+      //    data) can carry over from whoever used this app before.
+      session.clear();
+
       // 1. Firebase login
       final credential = await _auth.signInWithEmailAndPassword(
         email: email.trim(),

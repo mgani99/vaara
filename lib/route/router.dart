@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:my_app/banktransaction/view/transaction_view_page.dart';
+import 'package:my_app/applicant/view/apply_page.dart';
 import 'package:my_app/property/view/lease_creation_screen.dart';
 import 'package:my_app/property/view/lease_details_screen.dart';
 import 'package:my_app/property/view/multi_family_property_creation.dart';
@@ -55,7 +56,19 @@ import 'package:my_app/route/route_constants.dart';
 import '../payments/view/payment_detail_page.dart' show PaymentDetailPage;
 import '../portfolio/view/portfolio_details.dart';
 
-Route<dynamic> generateRoute(RouteSettings settings) {
+Route<dynamic>? generateRoute(RouteSettings settings) {
+  // An applicant's private link (".../#/apply?t=TOKEN") opens without any sign-in.
+  final uri = Uri.tryParse(settings.name ?? '/');
+  if (uri != null && uri.path == '/apply') {
+    return MaterialPageRoute(
+      settings: RouteSettings(name: uri.path),
+      builder: (_) => ApplyPage(token: uri.queryParameters['t'] ?? ''),
+    );
+  }
+  if (settings.name == '/' &&
+      WidgetsBinding.instance.platformDispatcher.defaultRouteName.startsWith('/apply')) {
+    return null; // nothing under the applicant page, so it has no back arrow
+  }
   switch (settings.name) {
 
   // ------------------------------------------------------------
@@ -187,7 +200,12 @@ Route<dynamic> generateRoute(RouteSettings settings) {
       final mode = args["mode"];
 
       return MaterialPageRoute(
-        builder: (_) => TenantCreationPage(tenantId: tenantId,leaseId:leaseId, mode: mode,),
+        builder: (_) => TenantCreationPage(
+          tenantId: tenantId,
+          leaseId: leaseId,
+          mode: mode,
+          prefill: (args['prefill'] as Map?)?.map((k, v) => MapEntry('$k', '$v')),
+        ),
 
       );
 

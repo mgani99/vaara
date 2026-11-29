@@ -34,14 +34,18 @@ class _UnifiedInviteScreenState extends State<UnifiedInviteScreen> {
 
     for (var invite in widget.invites) {
       final orgId = invite["orgId"];
-      final inviterEmail = invite["email"]; // inviter email
-      final inviterUser = await userRepo.getByEmail(inviterEmail);
+      final inviterEmail = (invite["inviterEmail"] ?? '').toString();
+      final inviterUser =
+          inviterEmail.isEmpty ? null : await userRepo.getByEmail(inviterEmail);
 
       final orgName = await orgRepo.getOrgName(orgId);
 
       details[invite["inviteId"]] = {
         "orgName": orgName,
-        "invitedByName": "Unknown",
+        "invitedByName": (inviterUser == null ? null : "${inviterUser.firstName} ${inviterUser.lastName}".trim()) ??
+            ((invite["inviter"] ?? '').toString().isNotEmpty
+                ? invite["inviter"].toString()
+                : "Unknown"),
         "invitedByEmail": inviterEmail,
       };
     }

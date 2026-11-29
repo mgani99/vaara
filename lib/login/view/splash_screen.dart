@@ -8,6 +8,8 @@ import 'package:my_app/login/model/org_user_repository.dart';
 import 'package:my_app/login/service/role_resolver.dart';
 import 'package:my_app/session/app_data.dart';
 import 'package:my_app/route/route_constants.dart';
+import 'package:my_app/security/biometric_lock_screen.dart';
+import 'package:my_app/security/biometric_service.dart';
 
 class SplashScreen extends StatefulWidget {
   const SplashScreen({super.key});
@@ -51,6 +53,22 @@ class _SplashScreenState extends State<SplashScreen> {
         arguments: {"email": refreshed.email},
       );
     }
+
+    // ------------------------------------------------------------
+    // 2b. Biometric lock (cold start only; a fresh password login skips it)
+    // ------------------------------------------------------------
+    final bio = BiometricService.instance;
+    if (!bio.unlockedThisRun && await bio.isEnabled) {
+      if (!mounted) return;
+      final ok = await Navigator.of(context).push<bool>(
+        MaterialPageRoute(builder: (_) => const BiometricLockScreen()),
+      );
+      if (ok != true) {
+        await auth.signOut();
+        return _goTo(logInScreenRoute);
+      }
+    }
+    bio.unlockedThisRun = true;
 
     // ------------------------------------------------------------
     // 3. Load ReUser

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:firebase_database/firebase_database.dart';
 
@@ -26,6 +27,8 @@ class AppSession extends ChangeNotifier {
   ReUser? _user;
   String? _activeOrgId;
   String? _activeOrgName;
+  String _activeOrgLogoUrl = '';
+  StreamSubscription<DatabaseEvent>? _logoSub;
   String? _activeRole;
 
   List<Map<String, dynamic>> _organizations = [];
@@ -80,6 +83,13 @@ class AppSession extends ChangeNotifier {
   // ============================================================
   late final CacheSyncService cacheSync;
 
+  /// True while the org-wide listeners were stopped because of a contractor role.
+  bool _syncStoppedForContractor = false;
+
+  /// Tenant ids already looked up for a contractor (found or not), so a missing
+  /// tenant is not requested again on every rebuild.
+  final Set<String> _tenantLookups = {};
+
   AppSession({
     required this.roleResolver,
     required this.orgUserRepo,
@@ -102,7 +112,18 @@ class AppSession extends ChangeNotifier {
   ReUser? get user => _user;
   String? get activeOrgId => _activeOrgId;
   String? get activeOrgName => _activeOrgName;
+  /// The organization's logo (orgs/{id}/logoUrl), '' when it has none.
+  String get activeOrgLogoUrl => _activeOrgLogoUrl;
   String? get activeRole => _activeRole;
+
+  /// A contractor works from their own jobs only. For this role the session
+  /// does not load leases, rents, payments, valuations or the ledger, and the
+  /// org-wide live listeners are stopped.
+  bool get isContractor => _activeRole == 'contractor';
+
+  /// A tenant's session holds only their own lease, unit, building and tenant
+  /// record. Org-wide listeners are stopped for them, like for a contractor.
+  bool get isTenantRole => _activeRole == 'tenant';
   List<Map<String, dynamic>> get organizations => _organizations;
 
   Map<String, PropertyModel> get propertyCache => _propertyCache;
@@ -185,7 +206,10 @@ class AppSession extends ChangeNotifier {
   // ACTIVE ORG SETTERS
   // ============================================================
   void setActiveOrg(String? orgId) {
+    final changed = _activeOrgId != orgId;
     _activeOrgId = orgId;
+    _syncStoppedForContractor = false;
+    if (changed) _watchLogo(orgId);
 
     if (orgId != null) {
       cacheSync.attachOrg(orgId);
@@ -196,13 +220,47 @@ class AppSession extends ChangeNotifier {
     notifyListeners();
   }
 
+  void _watchLogo(String? orgId) {
+    _logoSub?.cancel();
+    _logoSub = null;
+    if (_activeOrgLogoUrl.isNotEmpty) _activeOrgLogoUrl = '';
+    if (orgId == null) return;
+    try {
+      _logoSub = FirebaseDatabase.instance.ref('orgs/$orgId/logoUrl').onValue.listen((e) {
+        final v = e.snapshot.value;
+        final url = v is String ? v : '';
+        if (url != _activeOrgLogoUrl) {
+          _activeOrgLogoUrl = url;
+          notifyListeners();
+        }
+      }, onError: (_) {});
+    } catch (_) {}
+  }
+
   void setActiveOrgName(String? name) {
     _activeOrgName = name;
     notifyListeners();
   }
 
   void setActiveRole(String? role) {
+    final wasStopped = _syncStoppedForContractor;
     _activeRole = role;
+
+    if (isContractor || isTenantRole) {
+      // Stop the live org-wide listeners (payments, leases ...) and drop anything
+      // financial that may already have arrived.
+      cacheSync.detachOrg();
+      _syncStoppedForContractor = true;
+      if (isContractor) _currentLeaseCache.clear();
+      _paymentCache.clear();
+      _valuationCache.clear();
+      _ledgerMonthCache.clear();
+      _recentPayments.clear();
+    } else if (wasStopped && _activeOrgId != null) {
+      // Same portfolio, different role (role switcher): start the listeners again.
+      cacheSync.attachOrg(_activeOrgId!);
+      _syncStoppedForContractor = false;
+    }
     notifyListeners();
   }
 
@@ -219,6 +277,7 @@ class AppSession extends ChangeNotifier {
     _paymentCache.clear();
     _userCache.clear();
     _ledgerMonthCache.clear();   // ⭐ NEW
+    _tenantLookups.clear();
     notifyListeners();
   }
 
@@ -241,6 +300,14 @@ class AppSession extends ChangeNotifier {
       ..clear()
       ..addEntries(units.map((u) => MapEntry(u.unitId, u)));
 
+    // A contractor gets names only (properties and units above), the managers'
+    // profiles, and the tenants of their accepted jobs (loadTenantsForJobs).
+    // No leases, rents, payments, valuations or ledger.
+    if (isContractor) {
+      await _loadContractorScope(orgId);
+      return;
+    }
+
     // 3. CURRENT LEASES
     final leases = await leaseRepo.getCurrentLeasesForOrg(orgId);
     _currentLeaseCache
@@ -259,6 +326,14 @@ class AppSession extends ChangeNotifier {
     _tenantCache
       ..clear()
       ..addEntries(tenants.map((t) => MapEntry(t.tenantId, t)));
+
+    // A tenant keeps only their own lease, unit, building and tenant record.
+    // No other tenants, staff profiles, valuations, payments or ledger.
+    if (isTenantRole) {
+      _pruneToTenant();
+      notifyListeners();
+      return;
+    }
 
     // 5. ORG USERS
     final orgUsers = await orgUserRepo.getUsersForOrg(orgId);
@@ -301,6 +376,77 @@ class AppSession extends ChangeNotifier {
     notifyListeners();
   }
 
+  static const _managerRoles = ['landlord', 'manager', 'property_manager'];
+
+  void _pruneToTenant() {
+    final email = (_user?.email ?? '').trim().toLowerCase();
+    final mine = <String>{
+      for (final t in _tenantCache.values)
+        if (email.isNotEmpty && t.email.trim().toLowerCase() == email) t.tenantId,
+    };
+    _currentLeaseCache.removeWhere(
+        (_, l) => !l.tenantIds.any((id) => mine.contains(id.toString())));
+    final unitIds = {for (final l in _currentLeaseCache.values) l.unitId};
+    _unitCache.removeWhere((id, _) => !unitIds.contains(id));
+    final propIds = {for (final u in _unitCache.values) u.propertyId};
+    _propertyCache.removeWhere((id, _) => !propIds.contains(id));
+    _tenantCache.removeWhere((id, _) => !mine.contains(id));
+    _orgUsersCache.clear();
+    _userCache.clear();
+    _valuationCache.clear();
+    _paymentCache.clear();
+    _ledgerMonthCache.clear();
+    _recentPayments.clear();
+  }
+
+  Future<void> _loadContractorScope(String orgId) async {
+    _currentLeaseCache.clear();
+    _tenantCache.clear();
+    _valuationCache.clear();
+    _paymentCache.clear();
+    _ledgerMonthCache.clear();
+    _tenantLookups.clear();
+
+    // Only the managers (to show who the job is for, and to message them) and the
+    // contractor themself; not the tenants or the other contractors.
+    final me = _user?.userId.toString();
+    final orgUsers = (await orgUserRepo.getUsersForOrg(orgId)).where((u) =>
+        u.userId == me || _managerRoles.any((r) => u.roles[r] == true));
+    _orgUsersCache
+      ..clear()
+      ..addEntries(orgUsers.map((u) => MapEntry(u.userId, u)));
+
+    _userCache.clear();
+    for (final orgUser in _orgUsersCache.values) {
+      final profile = await orgUserRepo.getUserProfile(orgUser.userId);
+      if (profile != null) _userCache[orgUser.userId] = profile;
+    }
+    notifyListeners();
+  }
+
+  /// For a contractor: loads the tenants of the given jobs (name and phone for
+  /// Call / Text). Ids already looked up are not requested again.
+  Future<void> loadTenantsForJobs(Iterable<String> tenantIds, {String? orgId}) async {
+    orgId ??= activeOrgId;
+    if (orgId == null || !isContractor) return;
+    final todo = tenantIds
+        .map((e) => e.toString())
+        .where((id) => id.isNotEmpty && !_tenantLookups.contains(id))
+        .toSet()
+        .toList();
+    if (todo.isEmpty) return;
+    _tenantLookups.addAll(todo);
+    try {
+      final tenants = await tenantRepo.getTenantsByIds(orgId, todo);
+      for (final t in tenants) {
+        _tenantCache[t.tenantId] = t;
+      }
+      if (tenants.isNotEmpty) notifyListeners();
+    } catch (_) {
+      _tenantLookups.removeAll(todo); // try again next time
+    }
+  }
+
   Future<Map<String, MonthlyLedgerModel>> getMonthlyLedger(
       String orgId,
       DateTime monthDate,
@@ -309,11 +455,10 @@ class AppSession extends ChangeNotifier {
 
     // Return from cache
     if (_ledgerMonthCache.containsKey(period)) {
-      print('cache hit $period');
+
       return _ledgerMonthCache[period]!;
     }
 
-    print('cache miss $period');
     // Fetch from DB
     final ref = FirebaseDatabase.instance
         .ref("orgs/$orgId/MonthlyLedger/$period");

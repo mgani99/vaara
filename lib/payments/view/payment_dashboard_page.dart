@@ -1,36 +1,56 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
 import 'package:my_app/property/model/tenant_repository.dart';
 import 'package:provider/provider.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../../property/domain/property_model.dart';
 import '../../route/route_constants.dart';
 import '../../session/app_data.dart';
+import '../../theme/app_colors.dart';
 import '../service/payment_service.dart';
+import 'package:my_app/theme/brand_header.dart';
 
+/// Rent collection for one month.
+///
+/// Conventions (same as the tenant ledger):
+///   "debit"  = charge to the tenant, "credit" = money received.
+///   Due      = balance forward + rent charged this month
+///   Owed     = Due - Received  (positive = tenant still owes)
 class PaymentDashboardPage extends StatefulWidget {
   const PaymentDashboardPage({super.key});
   @override
   State<PaymentDashboardPage> createState() => _PaymentDashboardPageState();
 }
 
+enum _Filter { all, unpaid, partial, paid }
+
+enum _Status { unpaid, partial, paid, overpaid, none }
+
 class _PaymentDashboardPageState extends State<PaymentDashboardPage> {
   DateTime selectedMonth =
   DateTime(DateTime.now().year, DateTime.now().month, 1);
-  late AppSession session;
+
   late final PaymentService _service;
   late final TenantRepository _tenantService;
+
+  late Future<_MonthData> _future;
   bool _isSearching = false;
+  _Filter _filter = _Filter.all;
   final TextEditingController _searchController = TextEditingController();
+
+  final NumberFormat _whole = NumberFormat("#,##0");
+  final NumberFormat _cents = NumberFormat("#,##0.00");
 
   @override
   void initState() {
     super.initState();
     _service = context.read<PaymentService>();
     _tenantService = context.read<TenantRepository>();
-    _searchController.addListener(() {
-      setState(() {}); // live filtering
-    });
+    _searchController.addListener(() => setState(() {}));
+    _future = _load();
   }
 
   @override
@@ -39,235 +59,675 @@ class _PaymentDashboardPageState extends State<PaymentDashboardPage> {
     super.dispose();
   }
 
-  Future<List<PaymentModel>> _loadPayments(BuildContext context) async {
+  // ------------------------------------------------------------------
+  // Data (fetched once per month, not on every keystroke / rebuild)
+  // ------------------------------------------------------------------
+
+  Future<_MonthData> _load() async {
     final session = context.read<AppSession>();
-    return await _service.getPaymentsForMonth(
-      session.activeOrgId!,
-      selectedMonth.year,
-      selectedMonth.month,
+    final orgId = session.activeOrgId!;
+
+    final payments = await _service.getPaymentsForMonth(
+        orgId, selectedMonth.year, selectedMonth.month);
+    final ledger = await session.getMonthlyLedger(
+        orgId, DateTime(selectedMonth.year, selectedMonth.month - 1, 1));
+
+    // Past tenants that are no longer in the cache (historical months).
+    final extra = <String, TenantModel>{};
+    for (final p in payments) {
+      final tid = p.tenantId;
+      if (tid == null || session.tenantCache.containsKey(tid)) continue;
+      if (extra.containsKey(tid)) continue;
+      final t = await _tenantService.getTenant(orgId, tid);
+      if (t != null) extra[tid] = t;
+    }
+
+    return _MonthData(
+      payments.where((p) => !p.isDeleted && p.status != "void").toList(),
+      ledger,
+      extra,
     );
   }
 
-  Future<Map<String, double>> _computeSummary(
-      List<PaymentModel> payments,
-      Map<String, UnitModel> units,
-      Map<String, LeaseDetailsModel?> leases,
-      Map<String, TenantModel> tenants,
-      ) async {
-    double expected = 0;
-    double received = 0;
+  void _reload() => setState(() {
+      _future = _load();
+    });
 
-    final session = context.read<AppSession>();
-
-    final monthLedger = await session.getMonthlyLedger(session.activeOrgId!, DateTime(selectedMonth.year, selectedMonth.month-1, 1));
-
-    // ⭐ Add beginningBalance for each unit+tenant
-    for (final unit in units.values) {
-      final lease = leases[unit.currentLeaseId];
-      if (lease == null || lease.tenantIds.isEmpty) continue;
-
-      final tenantId = lease.tenantIds.first;
-      final tenant = tenants[tenantId];
-      if (tenant == null) continue;
-      final ledger = monthLedger["${unit.unitId}_${tenant.tenantId}"];
-
-
-      final beginningBalance = ledger?.endingBalance ?? 0;
-      expected += beginningBalance;
-    }
-
-    // ⭐ Add rent expected/received
-    for (final p in payments) {
-      final eff = DateTime.fromMillisecondsSinceEpoch(
-        p.effectiveDateEpoch,
-        isUtc: true,
-      );
-
-      final isThisMonth =
-          eff.year == selectedMonth.year && eff.month == selectedMonth.month;
-
-      if (p.paymentType == "Rent" && isThisMonth) {
-        if (p.transactionType == "debit") {
-          expected += p.amount;
-        } else if (p.transactionType == "credit") {
-          received += p.amount;
-        }
-      }
-    }
-
-    return {
-      "expected": expected,
-      "received": received,
-      "balance": received - expected,
-    };
+  void _changeMonth(int delta) {
+    selectedMonth =
+        DateTime(selectedMonth.year, selectedMonth.month + delta, 1);
+    _reload();
   }
 
-  Widget _tinyKpiCard({
-    required String title,
-    required String value,
-    required IconData icon,
-  }) {
-    return Expanded(
-      child: Container(
-        padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 3),
-        decoration: BoxDecoration(
-          color: Colors.white,
-          borderRadius: BorderRadius.circular(6),
-          border: Border.all(color: Colors.grey.shade300),
-        ),
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
+  bool get _isCurrentMonth {
+    final now = DateTime.now();
+    return now.year == selectedMonth.year && now.month == selectedMonth.month;
+  }
+
+  bool _inSelectedMonth(PaymentModel p) {
+    final eff =
+    DateTime.fromMillisecondsSinceEpoch(p.effectiveDateEpoch, isUtc: true);
+    return eff.year == selectedMonth.year && eff.month == selectedMonth.month;
+  }
+
+  /// One row per unit+tenant for the selected month.
+  ///  * current month  -> units with an active lease
+  ///  * earlier months -> whoever has entries that month
+  List<_Row> _deriveRows(AppSession session, _MonthData d) {
+    final rows = <_Row>[];
+    final units = session.unitCache;
+
+    if (_isCurrentMonth) {
+      for (final unit in units.values) {
+        final lease = session.currentLeaseCache[unit.currentLeaseId];
+        if (lease == null || lease.tenantIds.isEmpty) continue;
+        final tenantId = lease.tenantIds.first;
+        final tenant = session.tenantCache[tenantId];
+        if (tenant == null) continue;
+
+        final row = _Row(unit, tenant, tenantId);
+        row.opening =
+            d.ledger["${unit.unitId}_$tenantId"]?.endingBalance ?? 0;
+        for (final p in d.payments) {
+          if (p.unitId == unit.unitId) _apply(row, p);
+        }
+        rows.add(row);
+      }
+      // A lease that has ended (or a unit that is now vacant) still keeps the
+      // payments made this month: show whoever has entries and is not
+      // already listed above.
+      final have = {for (final r in rows) '${r.unit.unitId}_${r.tenantId}'};
+      final extra = <String, _Row>{};
+      for (final p in d.payments) {
+        final tid = p.tenantId;
+        final uid = p.unitId;
+        if (tid == null || uid == null || have.contains('${uid}_$tid')) continue;
+        final unit = units[uid];
+        if (unit == null) continue;
+        final tenant = session.tenantCache[tid] ?? d.extraTenants[tid];
+        final row = extra.putIfAbsent('${uid}_$tid', () {
+          final r = _Row(unit, tenant, tid);
+          r.opening = d.ledger['${uid}_$tid']?.endingBalance ?? 0;
+          return r;
+        });
+        _apply(row, p);
+      }
+      rows.addAll(extra.values.where((r) => r.charged > 0 || r.received > 0));
+    } else {
+      final byKey = <String, _Row>{};
+      for (final p in d.payments) {
+        final tid = p.tenantId;
+        final uid = p.unitId;
+        if (tid == null || uid == null) continue;
+        final unit = units[uid];
+        if (unit == null) continue;
+        final tenant = session.tenantCache[tid] ?? d.extraTenants[tid];
+        final row = byKey.putIfAbsent("${uid}_$tid", () {
+          final r = _Row(unit, tenant, tid);
+          r.opening = d.ledger["${uid}_$tid"]?.endingBalance ?? 0;
+          return r;
+        });
+        _apply(row, p);
+      }
+      rows.addAll(byKey.values);
+    }
+
+    // Keep the unit order of the unit cache.
+    final order = <String?, int>{
+      for (final e in units.values.toList().asMap().entries)
+        e.value.unitId: e.key
+    };
+    rows.sort((a, b) =>
+        (order[a.unit.unitId] ?? 1 << 20).compareTo(order[b.unit.unitId] ?? 1 << 20));
+    return rows;
+  }
+
+  void _apply(_Row row, PaymentModel p) {
+    // Same rule as the tenant's payment history: every charge and payment
+    // counts; memo entries (Security Deposit) never touch the balance.
+    if (p.paymentType == "Security Deposit" || !_inSelectedMonth(p)) return;
+    if (p.transactionType == "debit") {
+      row.charged += p.amount;
+    } else {
+      row.received += p.amount;
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Helpers
+  // ------------------------------------------------------------------
+
+  String _money(double v, {bool cents = false}) {
+    final f = cents ? _cents : _whole;
+    return v < 0 ? "-\$${f.format(-v)}" : "\$${f.format(v)}";
+  }
+
+  bool _matches(AppSession session, _Row r) {
+    final q = _searchController.text.trim().toLowerCase();
+    if (!_isSearching || q.isEmpty) return true;
+    final prop =
+        session.propertyCache[r.unit.propertyId]?.name.toLowerCase() ?? "";
+    return r.unit.name.toLowerCase().contains(q) ||
+        (r.tenant?.name ?? "").toLowerCase().contains(q) ||
+        prop.contains(q);
+  }
+
+  bool _passesFilter(_Row r) {
+    switch (_filter) {
+      case _Filter.all:
+        return true;
+      case _Filter.unpaid:
+        return r.status == _Status.unpaid;
+      case _Filter.partial:
+        return r.status == _Status.partial;
+      case _Filter.paid:
+        return r.status == _Status.paid || r.status == _Status.overpaid;
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Build
+  // ------------------------------------------------------------------
+
+  @override
+  Widget build(BuildContext context) {
+    final session = context.watch<AppSession>();
+
+    return ProfessionalTheme(
+      child: Scaffold(
+        backgroundColor: AppColors.bg,
+        body: Column(
           children: [
-            Text(
-              value,
-              style: const TextStyle(
-                fontSize: 13,
-                fontWeight: FontWeight.bold,
-                color: Colors.black87,
+            _header(),
+            Expanded(
+              child: FutureBuilder<_MonthData>(
+          future: _future,
+          builder: (context, snap) {
+            if (snap.hasError) {
+              return Center(
+                  child: Text("Could not load payments\n${snap.error}",
+                      textAlign: TextAlign.center));
+            }
+            if (!snap.hasData) {
+              return const Center(child: CircularProgressIndicator());
+            }
+
+            final rows = _deriveRows(session, snap.data!);
+            return Align(
+              alignment: Alignment.topCenter,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 720),
+                child: RefreshIndicator(
+              onRefresh: () async {
+                _reload();
+                await _future;
+              },
+              child: ListView(
+                physics: const AlwaysScrollableScrollPhysics(),
+                padding: const EdgeInsets.fromLTRB(16, 16, 16, 28),
+                children: [
+                  _monthNav(),
+                  const SizedBox(height: 12),
+                  _summaryCard(rows),
+                  const SizedBox(height: 14),
+                  _filterChips(rows),
+                  const SizedBox(height: 14),
+                  ..._propertySections(session, rows),
+                ],
               ),
             ),
-            const SizedBox(height: 2),
-            Text(
-              title,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                fontSize: 11,
-                color: Colors.black54,
-                fontWeight: FontWeight.w500,
               ),
-            ),
-            const SizedBox(height: 2),
-            Icon(icon, size: 14, color: Colors.grey.shade600),
+            );
+          },
+        )),
           ],
         ),
       ),
     );
   }
 
-  Widget _buildSummaryBar(Map<String, double> totals, int rentedCount) {
-
-    final expected = totals["expected"] ?? 0;
-    final received = totals["received"] ?? 0;
-    final balance = totals["balance"] ?? 0;
-
-    final formatter = NumberFormat("#,##0", "en_US");
-    final balanceColor =
-    balance < 0 ? Colors.red.shade700 : Colors.green.shade700;
-
-    return Row(
-      children: [
-        _tinyKpiCard(
-          title: "Rented",
-          value: rentedCount.toString(),
-          icon: Icons.home_work,
-        ),
-        const SizedBox(width: 2),
-
-        _tinyKpiCard(
-
-          title: "Total Expected",
-          value: "\$${formatter.format(expected)}",
-          icon: Icons.attach_money,
-        ),
-        const SizedBox(width: 2),
-        _tinyKpiCard(
-          title: "Total Received",
-          value: "\$${formatter.format(received)}",
-          icon: Icons.payments,
-        ),
-        const SizedBox(width: 2),
-        Expanded(
-          child: Container(
-            padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 3),
-            decoration: BoxDecoration(
-              color: Colors.white,
-              borderRadius: BorderRadius.circular(6),
-              border: Border.all(color: Colors.grey.shade300),
-            ),
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Text(
-                  "\$${formatter.format(balance)}",
-                  style: TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.bold,
-                    color: balanceColor,
-                  ),
-                ),
-                const SizedBox(height: 2),
-                const Text(
-                  "Balance",
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 11,
-                    color: Colors.black54,
-                    fontWeight: FontWeight.w500,
-                  ),
-                ),
-                const SizedBox(height: 2),
-                Icon(Icons.account_balance_wallet,
-                    size: 14, color: Colors.grey.shade600),
-              ],
-            ),
-          ),
+  Widget _header() {
+    return BrandHeader(
+      title: 'Payment Tracker',
+      searchField: _isSearching
+          ? BrandSearchField(
+              controller: _searchController,
+              hint: 'Search unit, tenant or property',
+            )
+          : null,
+      actions: [
+        IconButton(
+          tooltip: _isSearching ? 'Close search' : 'Search',
+          icon: Icon(_isSearching ? Icons.close : Icons.search),
+          onPressed: () => setState(() {
+            if (_isSearching) _searchController.clear();
+            _isSearching = !_isSearching;
+          }),
         ),
       ],
     );
   }
 
-  Widget _buildMonthNav(double received) {
-    final monthName = DateFormat('MMMM yyyy').format(selectedMonth);
-
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+  Widget _monthNav() {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+      decoration: _card(),
       child: Row(
         children: [
           IconButton(
-            icon: const Icon(Icons.arrow_back_ios_new, size: 18),
-            onPressed: () {
-              setState(() {
-                selectedMonth = DateTime(
-                  selectedMonth.year,
-                  selectedMonth.month - 1,
-                  1,
-                );
-              });
-            },
+            tooltip: "Previous month",
+            icon: const Icon(Icons.chevron_left),
+            onPressed: () => _changeMonth(-1),
           ),
           Expanded(
             child: Column(
               children: [
-                Text(
-                  monthName,
-                  style: const TextStyle(
-                    fontSize: 18,
-                    fontWeight: FontWeight.bold,
+                Text(DateFormat("MMMM yyyy").format(selectedMonth),
+                    style: const TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w700,
+                        color: AppColors.ink)),
+                if (!_isCurrentMonth)
+                  GestureDetector(
+                    onTap: () {
+                      final n = DateTime.now();
+                      selectedMonth = DateTime(n.year, n.month, 1);
+                      _reload();
+                    },
+                    child: const Padding(
+                      padding: EdgeInsets.only(top: 2),
+                      child: Text("Back to this month",
+                          style: TextStyle(
+                              fontSize: 12,
+                              color: AppColors.primary,
+                              fontWeight: FontWeight.w600)),
+                    ),
                   ),
-                ),
-                Text(
-                  "Received: \$${received.toStringAsFixed(0)}",
-                  style: const TextStyle(
-                    fontSize: 14,
-                    color: Colors.black54,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
               ],
             ),
           ),
           IconButton(
-            icon: const Icon(Icons.arrow_forward_ios, size: 18),
-            onPressed: () {
-              setState(() {
-                selectedMonth = DateTime(
-                  selectedMonth.year,
-                  selectedMonth.month + 1,
-                  1,
-                );
-              });
+            tooltip: "Next month",
+            icon: const Icon(Icons.chevron_right),
+            onPressed: () => _changeMonth(1),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _summaryCard(List<_Row> rows) {
+    double due = 0, received = 0, outstanding = 0;
+    int paid = 0, partial = 0, unpaid = 0;
+    for (final r in rows) {
+      due += r.due;
+      received += r.received;
+      if (r.owed > 0.004) outstanding += r.owed;
+      switch (r.status) {
+        case _Status.paid:
+        case _Status.overpaid:
+          paid++;
+          break;
+        case _Status.partial:
+          partial++;
+          break;
+        case _Status.unpaid:
+          unpaid++;
+          break;
+        case _Status.none:
+          break;
+      }
+    }
+    final pct = due > 0 ? (received / due).clamp(0.0, 1.0) : 0.0;
+
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: _card(),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text("COLLECTED",
+                        style: TextStyle(
+                            fontSize: 11,
+                            letterSpacing: 0.6,
+                            fontWeight: FontWeight.w600,
+                            color: AppColors.muted)),
+                    const SizedBox(height: 2),
+                    Text(_money(received),
+                        style: const TextStyle(
+                            fontSize: 28,
+                            fontWeight: FontWeight.w800,
+                            color: AppColors.ink)),
+                  ],
+                ),
+              ),
+              Text("of ${_money(due)} due",
+                  style: const TextStyle(
+                      fontSize: 13, color: AppColors.muted)),
+            ],
+          ),
+          const SizedBox(height: 12),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(6),
+            child: LinearProgressIndicator(
+              value: pct,
+              minHeight: 8,
+              backgroundColor: AppColors.border,
+              valueColor: const AlwaysStoppedAnimation(AppColors.positive),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Icon(
+                outstanding > 0 ? Icons.error_outline : Icons.check_circle_outline,
+                size: 18,
+                color: outstanding > 0 ? AppColors.danger : AppColors.positive,
+              ),
+              const SizedBox(width: 6),
+              Text(
+                outstanding > 0
+                    ? "${_money(outstanding)} still to collect"
+                    : "Everything collected",
+                style: TextStyle(
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w600,
+                  color: outstanding > 0 ? AppColors.danger : AppColors.positive,
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _filterChips(List<_Row> rows) {
+    int count(_Filter f) {
+      final saved = _filter;
+      _filter = f;
+      final n = rows.where(_passesFilter).length;
+      _filter = saved;
+      return n;
+    }
+
+    Widget chip(_Filter f, String label) {
+      final selected = _filter == f;
+      return Padding(
+        padding: const EdgeInsets.only(right: 8),
+        child: ChoiceChip(
+          label: Text("$label ${count(f)}"),
+          selected: selected,
+          showCheckmark: false,
+          onSelected: (_) => setState(() => _filter = f),
+          selectedColor: AppColors.primary,
+          backgroundColor: AppColors.surface,
+          side: BorderSide(
+              color: selected ? AppColors.primary : AppColors.border),
+          labelStyle: TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w600,
+              color: selected ? Colors.white : AppColors.body),
+        ),
+      );
+    }
+
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      child: Row(children: [
+        chip(_Filter.all, "All"),
+        chip(_Filter.unpaid, "Unpaid"),
+        chip(_Filter.partial, "Partial"),
+        chip(_Filter.paid, "Paid"),
+      ]),
+    );
+  }
+
+  List<Widget> _propertySections(AppSession session, List<_Row> rows) {
+    final visible =
+    rows.where((r) => _matches(session, r) && _passesFilter(r)).toList();
+
+    if (visible.isEmpty) {
+      return [
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: 48),
+          child: Column(
+            children: [
+              const Icon(Icons.inbox_outlined,
+                  size: 40, color: AppColors.muted),
+              const SizedBox(height: 8),
+              Text(
+                rows.isEmpty
+                    ? "No rent activity for this month"
+                    : "Nothing matches your filter",
+                style: const TextStyle(color: AppColors.muted),
+              ),
+            ],
+          ),
+        ),
+      ];
+    }
+
+    final out = <Widget>[];
+    for (final property in session.propertyCache.values) {
+      final list =
+      visible.where((r) => r.unit.propertyId == property.propertyId).toList();
+      if (list.isEmpty) continue;
+
+      final due = list.fold<double>(0, (s, r) => s + r.due);
+      final rec = list.fold<double>(0, (s, r) => s + r.received);
+
+      out.add(Padding(
+        padding: const EdgeInsets.fromLTRB(2, 6, 2, 8),
+        child: Row(
+          children: [
+            const Icon(Icons.apartment, size: 16, color: AppColors.muted),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Text(property.name,
+                  style: const TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w700,
+                      color: AppColors.ink)),
+            ),
+            Text("${_money(rec)} / ${_money(due)}",
+                style:
+                const TextStyle(fontSize: 12, color: AppColors.muted)),
+          ],
+        ),
+      ));
+      for (final r in list) {
+        out.add(_UnitCard(
+          row: r,
+          money: _money,
+          monthLabel: DateFormat("MMMM").format(selectedMonth),
+          onOpen: () async {
+            await Navigator.pushNamed(
+              context,
+              paymentDetailsRoute,
+              arguments: {
+                "unitId": r.unit.unitId,
+                "tenantId": r.tenantId,
+                "navigationDate": selectedMonth,
+              },
+            );
+            if (mounted) _reload(); // entries may have changed
+          },
+        ));
+      }
+      out.add(const SizedBox(height: 10));
+    }
+    return out;
+  }
+
+  BoxDecoration _card() => BoxDecoration(
+    color: AppColors.surface,
+    borderRadius: BorderRadius.circular(12),
+    border: Border.all(color: AppColors.border),
+  );
+}
+
+// ======================================================================
+// Models
+// ======================================================================
+
+class _MonthData {
+  final List<PaymentModel> payments;
+  final Map<String, MonthlyLedgerModel> ledger;
+  final Map<String, TenantModel> extraTenants;
+  _MonthData(this.payments, this.ledger, this.extraTenants);
+}
+
+class _Row {
+  final UnitModel unit;
+  final TenantModel? tenant;
+  final String tenantId;
+
+  /// Balance forward from last month (positive = tenant owed it).
+  double opening = 0;
+
+  /// Rent charged this month.
+  double charged = 0;
+
+  /// Rent received this month.
+  double received = 0;
+
+  _Row(this.unit, this.tenant, this.tenantId);
+
+  double get due => opening + charged;
+  double get owed => due - received; // > 0 owes, < 0 credit
+
+  _Status get status {
+    if (due <= 0.004 && received <= 0.004) return _Status.none;
+    if (owed < -0.5) return _Status.overpaid;
+    if (owed <= 0.004) return _Status.paid;
+    if (received <= 0.004) return _Status.unpaid;
+    return _Status.partial;
+  }
+}
+
+// ======================================================================
+// Unit card
+// ======================================================================
+
+class _UnitCard extends StatefulWidget {
+  final _Row row;
+  final String Function(double, {bool cents}) money;
+  final String monthLabel;
+  final VoidCallback onOpen;
+
+  const _UnitCard({
+    required this.row,
+    required this.money,
+    required this.monthLabel,
+    required this.onOpen,
+  });
+
+  @override
+  State<_UnitCard> createState() => _UnitCardState();
+}
+
+class _UnitCardState extends State<_UnitCard> {
+  IconData _unitIcon(String type) {
+    switch (type.toLowerCase()) {
+      case "parking":
+        return Icons.local_parking;
+      case "garage":
+        return Icons.garage;
+      case "other":
+        return Icons.store_mall_directory;
+      default:
+        return Icons.home_work;
+    }
+  }
+
+  (String, Color, Color) _chip(_Status s) {
+    switch (s) {
+      case _Status.paid:
+        return ("Paid", AppColors.positive, AppColors.positiveSoft);
+      case _Status.overpaid:
+        return ("Credit", AppColors.positive, AppColors.positiveSoft);
+      case _Status.partial:
+        return ("Partial", AppColors.warning, AppColors.warningSoft);
+      case _Status.unpaid:
+        return ("Unpaid", AppColors.danger, AppColors.dangerSoft);
+      case _Status.none:
+        return ("No rent due", AppColors.muted, AppColors.border);
+    }
+  }
+
+  bool get _isMobile =>
+      !kIsWeb &&
+          (defaultTargetPlatform == TargetPlatform.android ||
+              defaultTargetPlatform == TargetPlatform.iOS);
+
+  String get _phone =>
+      (widget.row.tenant?.phone ?? "").replaceAll(RegExp(r'[^\d+]'), '');
+
+  String _reminderText() {
+    final name = (widget.row.tenant?.name ?? "").trim().split(" ").first;
+    final owed = widget.row.owed;
+    final amount = widget.money(owed > 0 ? owed : widget.row.due, cents: true);
+    final hello = name.isEmpty ? "Hi" : "Hi $name";
+    return "$hello, a friendly reminder that $amount is due for "
+        "${widget.monthLabel} rent (${widget.row.unit.name}). "
+        "Please let me know if you have any questions. Thank you!";
+  }
+
+  void _snack(String msg) {
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  /// Opens the phone's messaging app with the reminder prefilled.
+  /// On web/desktop (no SMS app) it shows the message to copy instead.
+  Future<void> _sendReminder() async {
+    final msg = _reminderText();
+    if (_phone.isEmpty) {
+      _snack("No phone number saved for this tenant");
+      return;
+    }
+    if (_isMobile) {
+      final sep = defaultTargetPlatform == TargetPlatform.iOS ? "&" : "?";
+      final uri = Uri.parse("sms:$_phone${sep}body=${Uri.encodeComponent(msg)}");
+      if (await launchUrl(uri)) return;
+    }
+    await _showCopyDialog(msg);
+  }
+
+  Future<void> _showCopyDialog(String msg) async {
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text("Text reminder"),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text("To: ${widget.row.tenant?.name ?? ''}  $_phone",
+                style: const TextStyle(color: AppColors.muted, fontSize: 12.5)),
+            const SizedBox(height: 10),
+            SelectableText(msg),
+          ],
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx), child: const Text("Close")),
+          FilledButton.icon(
+            icon: const Icon(Icons.copy, size: 16),
+            label: const Text("Copy message"),
+            onPressed: () async {
+              await Clipboard.setData(ClipboardData(text: msg));
+              if (ctx.mounted) Navigator.pop(ctx);
+              _snack("Message copied");
             },
           ),
         ],
@@ -275,812 +735,204 @@ class _PaymentDashboardPageState extends State<PaymentDashboardPage> {
     );
   }
 
-  bool _matchesSearch(UnitModel unit, TenantModel? tenant, String propertyName) {
-    if (!_isSearching || _searchController.text.trim().isEmpty) {
-      return true;
+  Future<void> _call() async {
+    if (_phone.isEmpty) {
+      _snack("No phone number saved for this tenant");
+      return;
     }
-    final q = _searchController.text.toLowerCase();
-    final unitName = unit.name.toLowerCase();
-    final propName = propertyName.toLowerCase();
-    final tenantName = (tenant?.name ?? "").toLowerCase();
-    return unitName.contains(q) ||
-        tenantName.contains(q) ||
-        propName.contains(q);
-  }
-
-  bool _matchesProperty(PropertyModel property) {
-    if (!_isSearching || _searchController.text.trim().isEmpty) {
-      return true;
+    if (!await launchUrl(Uri.parse("tel:$_phone"))) {
+      _snack("Can't place a call from this device: $_phone");
     }
-
-    final q = _searchController.text.toLowerCase();
-    return property.name.toLowerCase().contains(q);
   }
-  bool get isCurrentMonth {
-    final now = DateTime.now();
-    return now.year == selectedMonth.year && now.month == selectedMonth.month;
-  }
-
 
   @override
   Widget build(BuildContext context) {
-    session = context.watch<AppSession>();
+    final r = widget.row;
+    final m = widget.money;
+    final (label, fg, bg) = _chip(r.status);
 
-    return Scaffold(
-        body: FutureBuilder<List<PaymentModel>>(
-        future: _loadPayments(context),
-    builder: (context, snap) {
-    if (!snap.hasData) {
-    return const Center(child: CircularProgressIndicator());
-    }
+    final owed = r.owed;
+    final hasBalance = owed > 0.004;
+    final amountText = hasBalance
+        ? m(owed)
+        : owed < -0.004
+        ? m(-owed)
+        : "\$0";
+    final amountCaption = hasBalance
+        ? "Balance due"
+        : owed < -0.004
+        ? "Credit"
+        : "Settled";
+    final amountColor = hasBalance
+        ? AppColors.danger
+        : owed < -0.004
+        ? AppColors.positive
+        : AppColors.ink;
 
-    final payments = snap.data!;
-    final units = session.unitCache;
-    final leases = session.currentLeaseCache;
-    final tenants = session.tenantCache;
-    final properties = session.propertyCache;
+    final progress =
+    r.due > 0 ? (r.received / r.due).clamp(0.0, 1.0) : (r.received > 0 ? 1.0 : 0.0);
 
-    return FutureBuilder<Map<String, double>>(
-    future: _computeSummary(payments, units, leases, tenants),
-    builder: (context, totalsSnap) {
-    if (!totalsSnap.hasData) {
-    return const Center(child: CircularProgressIndicator());
-    }
-
-    final totals = totalsSnap.data!;
-    final propertyList = properties.values.toList();
-    final now = DateTime.now();
-    final isCurrentMonth =
-        now.year == selectedMonth.year && now.month == selectedMonth.month;
-
-    int rentedCount;
-
-    if (isCurrentMonth) {
-      rentedCount = _computeRentedCountCurrentMonth(
-        units.values.toList(),
-      );
-    } else {
-      rentedCount = _computeRentedCountHistorical(payments);
-    }
-
-
-    return ListView(
-    padding: const EdgeInsets.all(20),
-    children: [
-    Row(
-    children: [
-    Expanded(
-    child: _isSearching
-    ? TextField(
-    controller: _searchController,
-    autofocus: true,
-    decoration: const InputDecoration(
-    hintText: "Search payments...",
-    border: InputBorder.none,
-    ),
-    style: const TextStyle(
-    fontSize: 16,
-    color: Colors.black87,
-    ),
-    )
-        : Text(
-    "Payment Tracker",
-    style: Theme.of(context)
-        .textTheme
-        .headlineSmall
-        ?.copyWith(
-    fontWeight: FontWeight.w700,
-    color: Colors.black87,
-    ),
-    ),
-    ),
-    const SizedBox(width: 10),
-    IconButton(
-    icon: Icon(
-    _isSearching ? Icons.clear : Icons.search,
-    size: 22,
-    color: Colors.blue.shade700,
-    ),
-    onPressed: () {
-    setState(() {
-    if (_isSearching) _searchController.clear();
-    _isSearching = !_isSearching;
-    });
-    },
-    ),
-    ],
-    ),
-
-    const SizedBox(height: 16),
-
-    _buildMonthNav(totals["received"]!),
-    const SizedBox(height: 10),
-    _buildSummaryBar(totals, rentedCount),
-    const SizedBox(height: 20),
-      ...propertyList.where((property) {
-        if (_matchesProperty(property)) return true;
-
-        final propertyUnits = units.values
-            .where((u) => u.propertyId == property.propertyId)
-            .toList();
-
-        if (isCurrentMonth) {
-          // CURRENT MONTH → use active lease tenants
-          for (final unit in propertyUnits) {
-            final lease = leases[unit.currentLeaseId];
-            final tenant = (lease == null || lease.tenantIds.isEmpty)
-                ? null
-                : tenants[lease.tenantIds.first];
-
-            if (_matchesSearch(unit, tenant, property.name)) {
-              return true;
-            }
-          }
-        } else {
-          // HISTORICAL MONTH → use historical buckets
-          for (final p in payments) {
-            if (p.unitId == null) continue;
-
-            final unit = units[p.unitId];
-            if (unit == null || unit.propertyId != property.propertyId) continue;
-
-            final tenant = tenants[p.tenantId]; // historical tenant loaded earlier
-            if (!matchesSearch(unit, tenant)) continue;
-            if (_matchesSearch(unit, tenant, property.name)) {
-              return true;
-            }
-          }
-        }
-
-        return false;
-      })
-.map((property) {
-        final propertyUnits = units.values
-            .where((u) => u.propertyId == property.propertyId)
-            .toList();
-
-        return FutureBuilder<List<Widget>>(
-          future: _buildUnitCards(
-            propertyUnits,
-            payments,
-            leases,
-            tenants,
-            session.activeOrgId!,
-          ),
-          builder: (context, unitSnap) {
-            if (!unitSnap.hasData) {
-              return const SizedBox.shrink();
-            }
-
-            final unitCards = unitSnap.data!;
-            if (unitCards.isEmpty) return const SizedBox.shrink();
-
-            return Column(
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      decoration: BoxDecoration(
+        color: AppColors.surface,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: AppColors.border),
+      ),
+      child: Stack(
+        children: [
+      Material(
+        color: Colors.transparent,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(12),
+          onTap: widget.onOpen,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(14, 14, 12, 14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                ...unitCards,
+                Row(
+                  children: [
+                    Container(
+                      width: 38,
+                      height: 38,
+                      decoration: BoxDecoration(
+                        color: AppColors.primarySoft,
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Icon(_unitIcon(r.unit.type),
+                          size: 19, color: AppColors.primary),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(r.unit.name,
+                              style: const TextStyle(
+                                  fontSize: 15,
+                                  fontWeight: FontWeight.w700,
+                                  color: AppColors.ink)),
+                          const SizedBox(height: 2),
+                          Text(r.tenant?.name ?? "Former tenant",
+                              style: const TextStyle(
+                                  fontSize: 12.5, color: AppColors.muted)),
+                        ],
+                      ),
+                    ),
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      children: [
+                        Text(amountText,
+                            style: TextStyle(
+                                fontSize: 16,
+                                fontWeight: FontWeight.w800,
+                                color: amountColor)),
+                        const SizedBox(height: 2),
+                        Text(amountCaption,
+                            style: const TextStyle(
+                                fontSize: 11.5, color: AppColors.muted)),
+                      ],
+                    ),
+                    const SizedBox(width: 24),
+                  ],
+                ),
                 const SizedBox(height: 10),
-              ],
-            );
-          },
-        );
-      }),
-    ],
-    );
-    },
-    );
-    },
-        ),
-    );
-  }
-  bool matchesSearch(UnitModel unit, TenantModel? tenant) {
-    if (!_isSearching || _searchController.text.trim().isEmpty) return true;
-
-    final q = _searchController.text.toLowerCase();
-    final unitName = unit.name.toLowerCase();
-    final tenantName = (tenant?.name ?? "").toLowerCase();
-
-    return unitName.contains(q) || tenantName.contains(q);
-  }
-
-  int _computeRentedCountCurrentMonth(List<UnitModel> propertyUnits) {
-    int count = 0;
-    for (final unit in propertyUnits) {
-      final lease = session.currentLeaseCache[unit.currentLeaseId];
-      if (lease != null && lease.tenantIds.isNotEmpty) {
-        count++;
-      }
-    }
-    return count;
-  }
-  int _computeRentedCountHistorical(List<PaymentModel> payments) {
-    final rentedUnits = <String>{};
-
-    for (final p in payments) {
-      final eff = DateTime.fromMillisecondsSinceEpoch(
-        p.effectiveDateEpoch,
-        isUtc: true,
-      );
-
-      final isThisMonth =
-          eff.year == selectedMonth.year && eff.month == selectedMonth.month;
-
-      if (!isThisMonth) continue;
-
-      if (p.paymentType == "Rent") {
-        rentedUnits.add(p.unitId!);
-      }
-    }
-
-    return rentedUnits.length;
-  }
-
-  Future<List<Widget>> _buildUnitCards(
-      List<UnitModel> propertyUnits,
-      List<PaymentModel> payments,
-      Map<String, LeaseDetailsModel?> leases,
-      Map<String, TenantModel> tenants,
-      String orgId,
-      ) async {
-    final List<Widget> cards = [];
-
-    final monthLedger = await session.getMonthlyLedger(
-      orgId,
-      DateTime(selectedMonth.year, selectedMonth.month - 1, 1),
-    );
-
-    final now = DateTime.now();
-    final isCurrentMonth =
-        now.year == selectedMonth.year && now.month == selectedMonth.month;
-
-    // -----------------------------------------------------------
-    // Unified search matcher (unit + tenant + property)
-    // -----------------------------------------------------------
-    bool searchMatch(UnitModel unit, TenantModel? tenant) {
-      if (!_isSearching || _searchController.text.trim().isEmpty) return true;
-
-      final q = _searchController.text.toLowerCase();
-      final unitName = unit.name.toLowerCase();
-      final tenantName = (tenant?.name ?? "").toLowerCase();
-      final propertyName =
-          session.propertyCache[unit.propertyId]?.name.toLowerCase() ?? "";
-
-      return unitName.contains(q) ||
-          tenantName.contains(q) ||
-          propertyName.contains(q);
-    }
-
-    // -----------------------------------------------------------
-    // 🔵 MODE 1: CURRENT MONTH → active units + currentLeaseId
-    // -----------------------------------------------------------
-    if (isCurrentMonth) {
-      for (final unit in propertyUnits) {
-        final lease = leases[unit.currentLeaseId];
-        if (lease == null || lease.tenantIds.isEmpty) continue;
-
-        final tenantId = lease.tenantIds.first;
-        final tenant = tenants[tenantId];
-        if (tenant == null) continue;
-
-        if (!searchMatch(unit, tenant)) continue;
-
-        final ledger = monthLedger["${unit.unitId}_${tenant.tenantId}"];
-        final beginningBalance = ledger?.endingBalance ?? 0;
-
-        final unitPayments =
-        payments.where((p) => p.unitId == unit.unitId).toList();
-
-        double expectedRent = beginningBalance;
-        double receivedRent = 0;
-
-        for (final p in unitPayments) {
-          final eff = DateTime.fromMillisecondsSinceEpoch(
-            p.effectiveDateEpoch,
-            isUtc: true,
-          );
-
-          final isThisMonth =
-              eff.year == selectedMonth.year && eff.month == selectedMonth.month;
-
-          if (p.paymentType == "Rent" && isThisMonth) {
-            if (p.transactionType == "debit") {
-              expectedRent += p.amount;
-            } else if (p.transactionType == "credit") {
-              receivedRent += p.amount;
-            }
-          }
-        }
-
-        final balance = receivedRent - expectedRent;
-
-        cards.add(
-          ExpandableUnitCard(
-            unit: unit,
-            tenant: tenant,
-            rent: expectedRent - beginningBalance,
-            otherDues: 0,
-            pastBalance: beginningBalance,
-            paid: receivedRent,
-            balance: balance,
-            onOpenDetails: () {
-              Navigator.pushNamed(
-                context,
-                paymentDetailsRoute,
-                arguments: {
-                  "unitId": unit.unitId,
-                  "tenantId": tenant.tenantId,
-                  "navigationDate": selectedMonth,
-                },
-              );
-            },
-          ),
-        );
-      }
-
-      return cards;
-    }
-
-    // -----------------------------------------------------------
-    // 🔴 MODE 2: HISTORICAL MONTH → PaymentModel.unitId + tenantId
-    // -----------------------------------------------------------
-
-    final Map<String, _HistoricalBucket> buckets = {};
-
-    for (final p in payments) {
-      final eff = DateTime.fromMillisecondsSinceEpoch(
-        p.effectiveDateEpoch,
-        isUtc: true,
-      );
-
-      final isThisMonth =
-          eff.year == selectedMonth.year && eff.month == selectedMonth.month;
-
-      if (!isThisMonth) continue;
-
-      final unit = session.unitCache[p.unitId];
-      if (unit == null) continue;
-
-      // Load historical tenant
-      TenantModel? tenant;
-
-      if (p.tenantId != null) {
-        tenant = tenants[p.tenantId];
-
-        if (tenant == null) {
-          tenant = await _tenantService.getTenant(
-            session.activeOrgId!,
-            p.tenantId!,
-          );
-
-          if (tenant != null) {
-            tenants[p.tenantId!] = tenant;
-          }
-        }
-      }
-
-      if (tenant == null) {
-        print("HISTORICAL PAYMENT MISSING TENANT → UNIT: ${unit.name}");
-      }
-
-      final key = "${unit.unitId}_${tenant?.tenantId ?? 'NO_TENANT'}";
-
-      buckets.putIfAbsent(key, () => _HistoricalBucket(unit, tenant, p.tenantId!));
-
-
-      if (p.paymentType == "Rent") {
-        if (p.transactionType == "debit") {
-          buckets[key]!.expected += p.amount;
-        } else if (p.transactionType == "credit") {
-          buckets[key]!.received += p.amount;
-        }
-      }
-    }
-
-    // -----------------------------------------------------------
-    // Sort historical buckets using current unit order
-    // -----------------------------------------------------------
-    final orderedUnits = session.unitCache.values.toList();
-    final unitOrderIndex = {
-      for (int i = 0; i < orderedUnits.length; i++)
-        orderedUnits[i].unitId: i
-    };
-
-    final sortedKeys = buckets.keys.toList()
-      ..sort((a, b) {
-        final unitA = buckets[a]!.unit;
-        final unitB = buckets[b]!.unit;
-
-        final idxA = unitOrderIndex[unitA.unitId] ?? 99999;
-        final idxB = unitOrderIndex[unitB.unitId] ?? 99999;
-
-        return idxA.compareTo(idxB);
-      });
-
-    // -----------------------------------------------------------
-    // Build historical cards
-    // -----------------------------------------------------------
-    for (final key in sortedKeys) {
-      final bucket = buckets[key];
-
-      if (!searchMatch(bucket!.unit, bucket.tenant)) continue;
-
-      final ledgerKey = "${bucket.unit.unitId}_${bucket.tenant?.tenantId}";
-      final ledger = monthLedger[ledgerKey];
-      final beginningBalance = ledger?.endingBalance ?? 0;
-
-      final totalExpected = beginningBalance + bucket.expected;
-      final balance = bucket.received - totalExpected;
-
-      cards.add(
-        ExpandableUnitCard(
-          unit: bucket.unit,
-          tenant: bucket.tenant,
-          rent: bucket.expected,
-          otherDues: 0,
-          pastBalance: beginningBalance,
-          paid: bucket.received,
-          balance: balance,
-          onOpenDetails: () {
-            Navigator.pushNamed(
-              context,
-              paymentDetailsRoute,
-              arguments: {
-                "unitId": bucket.unit.unitId!,
-                "tenantId": bucket.tenantId,
-                "navigationDate": selectedMonth,
-              },
-            );
-          },
-        ),
-      );
-    }
-
-    return cards;
-  }
-
-
-
-}
-
-class _HistoricalBucket {
-  final UnitModel unit;
-  final TenantModel? tenant;
-  final String tenantId;
-
-  double expected = 0;
-  double received = 0;
-
-  _HistoricalBucket(this.unit, this.tenant, this.tenantId);
-}
-
-class ExpandableUnitCard extends StatefulWidget {
-  final UnitModel unit;
-  final TenantModel? tenant;
-
-  final double rent;
-  final double otherDues;
-  final double pastBalance;
-  final double paid;
-  final double balance;
-
-  final VoidCallback onOpenDetails;
-
-  const ExpandableUnitCard({
-    super.key,
-    required this.unit,
-    required this.tenant,
-    required this.rent,
-    required this.otherDues,
-    required this.pastBalance,
-    required this.paid,
-    required this.balance,
-    required this.onOpenDetails,
-  });
-
-  @override
-  State<ExpandableUnitCard> createState() => _ExpandableUnitCardState();
-}
-
-class _ExpandableUnitCardState extends State<ExpandableUnitCard> {
-  bool expandDues = false;
-  bool expandPayments = false;
-
-  void _showTenantMenu() {
-    final tenant = widget.tenant;
-
-    showModalBottomSheet(
-      context: context,
-      builder: (context) {
-        return SafeArea(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              ListTile(
-                leading: const Icon(Icons.attach_money, size: 20),
-                title: const Text("Pay Rent", style: TextStyle(fontSize: 12)),
-                onTap: () {
-                  Navigator.pop(context);
-                  // TODO: Implement Pay Rent
-                },
-              ),
-              ListTile(
-                leading: const Icon(Icons.account_balance_wallet, size: 20),
-                title: const Text("Pay Current Balance", style: TextStyle(fontSize: 12)),
-                onTap: () {
-                  Navigator.pop(context);
-                  // TODO: Implement Pay Current Balance
-                },
-              ),
-              ListTile(
-                leading: const Icon(Icons.phone, size: 20),
-                title: const Text("Call Tenant", style: TextStyle(fontSize: 12)),
-                onTap: () {
-                  Navigator.pop(context);
-                  // TODO: Implement Call Tenant
-                },
-              ),
-              ListTile(
-                leading: const Icon(Icons.sms, size: 20),
-                title: const Text("Text Tenant", style: TextStyle(fontSize: 12)),
-                onTap: () {
-                  Navigator.pop(context);
-                  // TODO: Implement Text Tenant
-                },
-              ),
-            ],
-          ),
-        );
-      },
-    );
-  }
-  IconData get _tenantIcon => Icons.person;
-
-  @override
-  Widget build(BuildContext context) {
-    final duesColor = Colors.red.shade700;
-    final paymentColor = Colors.green.shade700;
-    final balanceColor =
-    widget.balance >= 0 ? Colors.green.shade700 : Colors.red.shade700;
-
-    final tenantFullName = widget.tenant?.name ?? "Vacant";
-    final tenantFirstName = tenantFullName.split(" ").first;
-
-    final totalDues =
-        widget.rent + widget.otherDues + widget.pastBalance;
-
-    return GestureDetector(
-      onTap: widget.onOpenDetails,
-      onLongPress: _showTenantMenu,
-      child: Container(
-        padding: const EdgeInsets.all(12),
-        margin: const EdgeInsets.only(bottom: 10),
-        decoration: BoxDecoration(
-          color: Colors.white,
-          borderRadius: BorderRadius.circular(6),
-          border: Border.all(color: Colors.grey.shade500),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withOpacity(0.1),
-              blurRadius: 4,
-              offset: const Offset(0, 2),
-            ),
-          ],
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-
-            // ---------------------------------------------------------
-            // UNIT NAME + FIRST NAME
-            // ---------------------------------------------------------
-            // ---------------------------------------------------------
-// UNIT NAME WITH ICON
-// ---------------------------------------------------------
-            Row(
-              children: [
-                Icon(
-                  _unitTypeIcon(widget.unit.type),
-                  size: 16,
-                  color: Colors.blueGrey.shade700,
-                ),
-                const SizedBox(width: 6),
-                Text(
-                  widget.unit.name,
-                  style: const TextStyle(
-                    fontSize: 14,
-                    color: Colors.black87,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-              ],
-            ),
-
-            const SizedBox(height: 6),
-
-// ---------------------------------------------------------
-// TENANT FULL NAME WITH ICON
-// ---------------------------------------------------------
-            Row(
-              children: [
-                Icon(
-                  _tenantIcon,
-                  size: 16,
-                  color: Colors.grey.shade700,
-                ),
-                const SizedBox(width: 6),
-                Text(
-                  tenantFullName,
-                  style: const TextStyle(
-                    fontSize: 12,
-                    color: Colors.black54,
-                    fontWeight: FontWeight.w500,
-                  ),
-                ),
-              ],
-            ),
-
-
-            const SizedBox(height: 1),
-
-            // ---------------------------------------------------------
-            // EXPECTED + BALANCE ROW
-            // ---------------------------------------------------------
-            Row(
-              children: [
-                GestureDetector(
-                  onTap: () => setState(() => expandDues = !expandDues),
-                  child: Icon(
-                    expandDues
-                        ? Icons.remove_circle_outline
-                        : Icons.add_circle_outline,
-                    size: 18,
-                    color: Colors.grey,
-                  ),
-                ),
-                const SizedBox(width: 6),
-
-                Expanded(
-                  child: Text(
-                    "Expected  \$${totalDues.toStringAsFixed(0)}",
-                    style: const TextStyle(
-                      fontSize: 13,
-                      color: Colors.black87,
-                    ),
-                  ),
-                ),
-
-                Column(
-                  crossAxisAlignment: CrossAxisAlignment.end,
+                Row(
                   children: [
-                    Text(
-                      "\$${widget.balance.toStringAsFixed(0)}",
-                      style: TextStyle(
-                        fontSize: 15,
-                        fontWeight: FontWeight.bold,
-                        color: balanceColor,
+                    Container(
+                      padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                      decoration: BoxDecoration(
+                        color: bg,
+                        borderRadius: BorderRadius.circular(20),
+                      ),
+                      child: Text(label,
+                          style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w700,
+                              color: fg)),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(4),
+                        child: LinearProgressIndicator(
+                          value: progress,
+                          minHeight: 5,
+                          backgroundColor: AppColors.border,
+                          valueColor: AlwaysStoppedAnimation(
+                              r.status == _Status.partial
+                                  ? AppColors.warning
+                                  : AppColors.positive),
+                        ),
                       ),
                     ),
-                    const SizedBox(height: 2),
-                    const Text(
-                      "Balance",
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: Colors.black54,
-                      ),
-                    ),
+                    const SizedBox(width: 10),
+                    Text("${m(r.received)} of ${m(r.due)}",
+                        style: const TextStyle(
+                            fontSize: 12, color: AppColors.muted)),
                   ],
-                ),
-
-                const SizedBox(width: 6),
-                const Icon(Icons.chevron_right,
-                    size: 18, color: Colors.blue),
-              ],
-            ),
-
-            // ---------------------------------------------------------
-            // EXPANDED DUES
-            // ---------------------------------------------------------
-            if (expandDues) ...[
-              const SizedBox(height: 10),
-              Padding(
-                padding: const EdgeInsets.only(left: 28),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    _detailRow("Past Due", widget.pastBalance,
-                        color: duesColor),
-                    const SizedBox(height: 6),
-                    _detailRow("Rent", widget.rent, color: duesColor),
-                    const SizedBox(height: 6),
-                    _detailRow("Late fees", widget.otherDues,
-                        color: duesColor),
-                    const SizedBox(height: 6),
-                    _detailRow("Utilities", widget.pastBalance,
-                        color: duesColor),
-                  ],
-                ),
-              ),
-            ],
-
-            const SizedBox(height: 3),
-
-            // ---------------------------------------------------------
-            // RECEIVED ROW
-            // ---------------------------------------------------------
-            Row(
-              children: [
-                GestureDetector(
-                  onTap: () => setState(() => expandPayments = !expandPayments),
-                  child: Icon(
-                    expandPayments
-                        ? Icons.remove_circle_outline
-                        : Icons.add_circle_outline,
-                    size: 18,
-                    color: Colors.grey,
-                  ),
-                ),
-                const SizedBox(width: 8),
-
-                Expanded(
-                  child: Text(
-                    "Received  \$${widget.paid.toStringAsFixed(0)}",
-                    style: const TextStyle(
-                      fontSize: 13,
-                      color: Colors.black87,
-                    ),
-                  ),
                 ),
               ],
             ),
-
-            // ---------------------------------------------------------
-            // EXPANDED PAYMENTS
-            // ---------------------------------------------------------
-            if (expandPayments) ...[
-              const SizedBox(height: 10),
-              Padding(
-                padding: const EdgeInsets.only(left: 28),
-                child: Column(
-                  children: [
-                    _detailRow("Paid", widget.paid, color: paymentColor),
-                  ],
-                ),
-              ),
-            ],
-          ],
+          ),
         ),
       ),
-    );
-  }IconData _unitTypeIcon(String type) {
-    switch (type.toLowerCase()) {
-      case "parking":
-        return Icons.local_parking;        // 🅿️ Parking
-      case "garage":
-        return Icons.garage;               // 🚗 Garage
-      case "other":
-        return Icons.store_mall_directory; // 🏬 Other / Commercial
-      case "residential":
-      default:
-        return Icons.home_work;            // 🏠 Default Residential
-    }
-  }
-
-
-
-  Widget _detailRow(String label, double value, {Color? color}) {
-    return Wrap(
-      spacing: 8,
-      children: [
-        Text(label,
-            style: const TextStyle(fontSize: 12, color: Colors.black87)),
-        Text(
-          "\$${value.toStringAsFixed(0)}",
-          style: TextStyle(
-            fontSize: 12,
-            fontWeight: FontWeight.bold,
-            color: color ?? Colors.black87,
-          ),
-        ),
-      ],
+      Positioned(
+        top: 0,
+        right: 0,
+        child: PopupMenuButton<String>(
+                      tooltip: 'More',
+                      icon: const Icon(Icons.more_vert,
+                          size: 20, color: AppColors.muted),
+                      padding: EdgeInsets.zero,
+                      iconSize: 20,
+                      onSelected: (v) {
+                        switch (v) {
+                          case 'ledger':
+                            widget.onOpen();
+                          case 'remind':
+                            _sendReminder();
+                          case 'call':
+                            _call();
+                        }
+                      },
+                      itemBuilder: (_) => [
+                        const PopupMenuItem(
+                          value: 'ledger',
+                          child: ListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            leading: Icon(Icons.receipt_long_outlined, size: 20),
+                            title: Text('Open ledger'),
+                          ),
+                        ),
+                        if (hasBalance)
+                          const PopupMenuItem(
+                            value: 'remind',
+                            child: ListTile(
+                              dense: true,
+                              contentPadding: EdgeInsets.zero,
+                              leading: Icon(Icons.sms_outlined, size: 20),
+                              title: Text('Send reminder'),
+                            ),
+                          ),
+                        if (hasBalance)
+                          const PopupMenuItem(
+                            value: 'call',
+                            child: ListTile(
+                              dense: true,
+                              contentPadding: EdgeInsets.zero,
+                              leading: Icon(Icons.phone_outlined, size: 20),
+                              title: Text('Call tenant'),
+                            ),
+                          ),
+                      ],
+                    ),
+      ),
+        ],
+      ),
     );
   }
 }

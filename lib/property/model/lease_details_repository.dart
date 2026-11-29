@@ -1,6 +1,7 @@
 import 'package:firebase_database/firebase_database.dart';
 
 import '../domain/property_model.dart';
+import 'lease_audit_repository.dart';
 
 class LeaseDetailsRepository {
   final _db = FirebaseDatabase.instance.ref();
@@ -170,10 +171,48 @@ class LeaseDetailsRepository {
         .set(value);
   }
 
-  Future<void> updateLease(LeaseDetailsModel lease) async {
-    await _db
-        .child("orgs/${lease.orgId}/LeaseDetails/${lease.leaseId}")
-        .update(lease.toMap());
+  /// Saves [lease]. The old record is kept in the lease's activity log so the
+  /// change can be undone. [pointerUnitId] / [pointerBefore] are for changes
+  /// that also moved the unit's current-lease pointer.
+  Future<void> updateLease(
+    LeaseDetailsModel lease, {
+    String? action,
+    bool undoable = true,
+    String? pointerUnitId,
+    String pointerBefore = '',
+  }) async {
+    final ref =
+        _db.child("orgs/${lease.orgId}/LeaseDetails/${lease.leaseId}");
+    final next = lease.toMap();
+    try {
+      final snap = await ref.get();
+      if (snap.exists && snap.value is Map) {
+        final old = Map<String, dynamic>.from(
+            LeaseAuditRepository.deepCopy(snap.value) as Map);
+        final changes = LeaseAuditRepository.diff(old, next);
+        if (changes.isNotEmpty) {
+          final label = action ??
+              switch (lease.status) {
+                'ending' => 'Scheduled lease end',
+                'ended' => 'Ended lease',
+                _ => 'Edited lease',
+              };
+          await LeaseAuditRepository().record(
+            orgId: lease.orgId,
+            leaseId: lease.leaseId,
+            action: label,
+            before: old,
+            changes: changes,
+            pointerUnitId: pointerUnitId,
+            pointerBefore: pointerBefore,
+            undoable: undoable,
+          );
+        }
+      }
+    } catch (_) {
+      // The log is best effort: never block saving the lease.
+    }
+    await ref.update(next);
   }
 
 

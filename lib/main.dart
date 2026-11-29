@@ -1,4 +1,5 @@
 import 'dart:ui';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:my_app/model/property.dart';
 import 'package:my_app/payments/repository/payment_repository.dart';
@@ -78,6 +79,13 @@ Future<void> main() async {
   await Firebase.initializeApp(
     options: DefaultFirebaseOptions.currentPlatform,
   );
+
+  // Testing two accounts at once on the web: build with
+  //   --dart-define=PER_TAB_LOGIN=true
+  // and every browser tab keeps its own login instead of sharing one.
+  if (kIsWeb && const bool.fromEnvironment('PER_TAB_LOGIN')) {
+    await FirebaseAuth.instance.setPersistence(Persistence.SESSION);
+  }
 
   runApp(const MyApp());
 }
@@ -313,6 +321,20 @@ class MyApp extends StatelessWidget {
         title: 'Rental.AI',
         theme: AppTheme.lightTheme(context),
         scrollBehavior: MyCustomScrollBehavior(),
+        // Phones with a large system font (common on Galaxy devices) would
+        // otherwise overflow the compact cards: allow up to 120%.
+        builder: (context, child) {
+          final mq = MediaQuery.of(context);
+          return MediaQuery(
+            data: mq.copyWith(
+              textScaler: mq.textScaler.clamp(
+                minScaleFactor: 1.0,
+                maxScaleFactor: 1.2,
+              ),
+            ),
+            child: child ?? const SizedBox.shrink(),
+          );
+        },
         initialRoute: splashRoute,
         onGenerateRoute: router.generateRoute,
       ),

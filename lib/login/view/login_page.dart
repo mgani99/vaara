@@ -1,3 +1,5 @@
+import 'package:my_app/security/biometric_service.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:my_app/login/controller/login_controller.dart';
 import 'package:my_app/route/route_constants.dart';
@@ -34,9 +36,15 @@ class _LoginScreenState extends State<LoginScreen> {
 
     _loading = state is LoginLoading;
 
-    if (state is LoginSuccess) {
+    // Only a signed-in user moves on: a leftover LoginSuccess after signing
+    // out must not. The splash screen does the rest of the sign-in steps
+    // (pending invitations, org and role), so a fresh login gets the same
+    // treatment as reopening the app.
+    if (state is LoginSuccess && FirebaseAuth.instance.currentUser != null) {
+      // Typing the password counts as unlocking for this run.
+      BiometricService.instance.unlockedThisRun = true;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        Navigator.pushReplacementNamed(context, homeRoute);
+        Navigator.pushReplacementNamed(context, splashRoute);
       });
     }
 

@@ -62,9 +62,12 @@ class PortfolioRepository {
   // Update portfolio
   // ------------------------------------------------------------
   Future<void> updatePortfolio(String orgId, PortfolioModel model) async {
-    await _db
-        .child("orgs/$orgId")
-        .update(model.toMap());
+    // The record's own ids always match the node it is written to.
+    await _db.child("orgs/$orgId").update({
+      ...model.toMap(),
+      "orgId": orgId,
+      "portfolioId": orgId,
+    });
   }
 
   // ------------------------------------------------------------

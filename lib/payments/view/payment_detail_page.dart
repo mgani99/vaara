@@ -8,8 +8,23 @@ import 'package:my_app/utils/export_file.dart';
 
 import '../../property/domain/property_model.dart';
 import '../../route/route_constants.dart';
-import '../service/payment_service.dart';
+import '../../theme/app_colors.dart';
+import '../../tenant/service/tenant_photo.dart';
+import '../../profile/view/user_avatar.dart';
+import '../../property/view/tenant_creation_page.dart';
 
+/// Tenant ledger for one unit.
+///
+/// Accounting rules used here (accounts-receivable style):
+///   * "debit"  = a charge to the tenant (rent, late fee, utility ...)
+///                -> balance goes UP
+///   * "credit" = money received / credit given
+///                -> balance goes DOWN
+///   * Balance = what the tenant owes. Positive = owes, negative = tenant credit.
+///   * Each month starts from the previous month's ending balance
+///     ("balance forward"), the entries of the month are replayed from
+///     OLDEST to NEWEST, and only then displayed newest first.
+///   * Deleted / void entries never count.
 class PaymentDetailPage extends StatefulWidget {
   final String unitId;
   final String tenantId;
@@ -27,77 +42,133 @@ class PaymentDetailPage extends StatefulWidget {
 }
 
 class _PaymentDetailPageState extends State<PaymentDetailPage> {
-  late Future<_HeaderBundle> _future;
-  DateTime _currentMonth = DateTime.now();
-  List<_RowData> _allRows = [];
+  late Future<_Header> _future;
+
+  /// Newest month first. Index 0 is the month the user navigated from.
+  final List<_MonthSection> _sections = [];
   bool _loadingMore = false;
   bool _noMoreData = false;
+
+  static const int _maxLookbackMonths = 12;
 
   @override
   void initState() {
     super.initState();
-    _currentMonth = widget.navigationDate;
-    _future = _loadHeader();
-
+    _future = _load();
   }
 
-  Future<_HeaderBundle> _loadHeader() async {
-    final session = context.read<AppSession>();
+  // ------------------------------------------------------------------
+  // Data
+  // ------------------------------------------------------------------
 
-    // Ledger month = previous month
-    final ledgerMonth = DateTime(
-      widget.navigationDate.year,
-      widget.navigationDate.month - 1,
-      1,
-    );
+  bool _isCharge(PaymentModel p) => p.transactionType == "debit";
+
+  /// Held as a liability, so shown for reference but never part of the
+  /// balance. Must match NON_RECEIVABLE_TYPES in the backend ledger job.
+  static const Set<String> _memoTypes = {"Security Deposit"};
+  bool _isMemo(PaymentModel p) => _memoTypes.contains(p.paymentType);
+
+  DateTime _eff(PaymentModel p) =>
+      DateTime.fromMillisecondsSinceEpoch(p.effectiveDateEpoch, isUtc: true);
+
+  List<PaymentModel> _forThisTenant(List<PaymentModel> all) {
+    // Entries saved without a tenant (older cash entries) belong to the
+    // unit's current lease holder.
+    final session = context.read<AppSession>();
+    final unit = session.unitCache[widget.unitId];
+    final lease =
+        unit == null ? null : session.currentLeaseCache[unit.currentLeaseId];
+    final adoptBlank = lease != null &&
+        lease.tenantIds.isNotEmpty &&
+        lease.tenantIds.first == widget.tenantId;
+    return all
+        .where((p) =>
+    p.unitId == widget.unitId &&
+        (p.tenantId == widget.tenantId ||
+            (adoptBlank && (p.tenantId ?? '').isEmpty)) &&
+        !p.isDeleted &&
+        p.status != "void" &&
+        p.status != "archived")
+        .toList();
+  }
+
+  double _net(List<PaymentModel> list) {
+    double n = 0;
+    for (final p in list) {
+      if (_isMemo(p)) continue;
+      n += _isCharge(p) ? p.amount : -p.amount;
+    }
+    return n;
+  }
+
+  /// Previous month's ending balance, or null when no ledger snapshot exists.
+  Future<double?> _openingFromLedger(AppSession session, DateTime month) async {
+    final prev = DateTime(month.year, month.month - 1, 1);
+    final map = await session.getMonthlyLedger(session.activeOrgId!, prev);
+    return map["${widget.unitId}_${widget.tenantId}"]?.endingBalance;
+  }
+
+  /// Replays one month oldest -> newest.
+  _MonthSection _buildSection(
+      DateTime month, List<PaymentModel> payments, double opening) {
+    final sorted = [...payments]..sort((a, b) {
+      final byDate = a.effectiveDateEpoch.compareTo(b.effectiveDateEpoch);
+      if (byDate != 0) return byDate;
+      // Same day: charges first, then payments, so a balance never dips
+      // below zero just because of the order they were typed in.
+      final ca = _isCharge(a) ? 0 : 1;
+      final cb = _isCharge(b) ? 0 : 1;
+      if (ca != cb) return ca.compareTo(cb);
+      return a.recordedAtEpoch.compareTo(b.recordedAtEpoch);
+    });
+
+    double running = opening;
+    final entries = <_Entry>[];
+    for (final p in sorted) {
+      final memo = _isMemo(p);
+      if (!memo) running += _isCharge(p) ? p.amount : -p.amount;
+      entries.add(_Entry(payment: p, balance: running, memo: memo));
+    }
+    return _MonthSection(month: month, opening: opening, entriesAsc: entries);
+  }
+
+  Future<_Header> _load() async {
+    final session = context.read<AppSession>();
+    final orgId = session.activeOrgId!;
 
     final unit = session.unitCache[widget.unitId]!;
-    final lease = session.currentLeaseCache[unit.currentLeaseId];
-    final tenant = session.tenantCache[widget.tenantId]!;
-
-    // Load ledger for previous month
-    final monthLedger = await session.getMonthlyLedger(
-      session.activeOrgId!,
-      ledgerMonth,
-    );
-
-    final ledger = monthLedger["${unit.unitId}_${tenant.tenantId}"];
-    final beginningBalance = ledger?.endingBalance ?? 0;
-
-
-    final payments = await session.getPaymentsForMonth(
-      session.activeOrgId!,
-      widget.navigationDate.year,
-      widget.navigationDate.month,
-    );
-
-    final filtered = payments.where((p) =>
-    p.unitId == widget.unitId &&
-        p.tenantId == widget.tenantId
-    ).toList();
-
-    filtered.sort((a, b) => b.effectiveDateEpoch.compareTo(a.effectiveDateEpoch));
-
-
-
-
-
-    double runningBalance = beginningBalance;
-    final rows = <_RowData>[];
-
-    for (final p in filtered) {
-      final isDebit = p.transactionType == "debit";
-      runningBalance += isDebit ? -p.amount : p.amount;
-
-      rows.add(_RowData(payment: p, balance: runningBalance));
+    // After the lease ends the unit no longer points at it, so find the
+    // tenant's lease on this unit (latest first) to keep showing its terms.
+    var lease = session.currentLeaseCache[unit.currentLeaseId];
+    if (lease == null) {
+      final mine = session.currentLeaseCache.values
+          .where((l) =>
+              l.unitId == widget.unitId && l.tenantIds.contains(widget.tenantId))
+          .toList()
+        ..sort((a, b) => b.endDateEpoch.compareTo(a.endDateEpoch));
+      if (mine.isNotEmpty) lease = mine.first;
     }
+    final tenant = session.tenantCache[widget.tenantId];
 
-    _allRows = rows;   // initialize master list
+    final month =
+    DateTime(widget.navigationDate.year, widget.navigationDate.month, 1);
 
-    return _HeaderBundle(
+    final all = await session.getPaymentsForMonth(orgId, month.year, month.month);
+    final mine = _forThisTenant(all);
+    final opening = await _openingFromLedger(session, month) ?? 0;
+
+    _sections
+      ..clear()
+      ..add(_buildSection(month, mine, opening));
+    _noMoreData = false;
+    _loadingMore = false;
+
+    return _Header(
       unitName: unit.name,
-      tenantName: tenant.name,
-      tenantPhone: tenant.phone,
+      tenantName: tenant?.name ?? "Tenant",
+      tenantId: widget.tenantId,
+      leaseId: lease?.leaseId ?? unit.currentLeaseId ?? '',
+      photoUrl: tenantPhotoUrl(session, tenant),
       rent: lease?.rentAmount ?? 0,
       leaseEnd: lease == null
           ? "-"
@@ -107,63 +178,52 @@ class _PaymentDetailPageState extends State<PaymentDetailPage> {
           isUtc: true,
         ),
       ),
-      beginningBalance: beginningBalance,
-      rows: _allRows,
     );
-
   }
 
   Future<void> _loadPreviousMonth() async {
-    if (_loadingMore || _noMoreData) return;
-
+    if (_loadingMore || _noMoreData || _sections.isEmpty) return;
     setState(() => _loadingMore = true);
 
     final session = context.read<AppSession>();
+    final orgId = session.activeOrgId!;
 
-    // Move to previous month
-    _currentMonth = DateTime(_currentMonth.year, _currentMonth.month - 1, 1);
+    var month = _sections.last.month;
+    final newer = _sections.last;
+    _MonthSection? found;
 
-    final payments = await session.getPaymentsForMonth(
-      session.activeOrgId!,
-      _currentMonth.year,
-      _currentMonth.month,
-    );
+    for (int i = 0; i < _maxLookbackMonths; i++) {
+      month = DateTime(month.year, month.month - 1, 1);
+      final all =
+      await session.getPaymentsForMonth(orgId, month.year, month.month);
+      final mine = _forThisTenant(all);
+      if (mine.isEmpty) continue;
 
-    // Filter for same unit + tenant
-    final filtered = payments.where((p) =>
-    p.unitId == widget.unitId &&
-        p.tenantId == widget.tenantId
-    ).toList();
+      // Opening balance: the stored ledger snapshot if there is one,
+      // otherwise work backwards from the newer month so the two months
+      // always join up (this month's opening = previous month's closing).
+      final opening = await _openingFromLedger(session, month) ??
+          (newer.opening - _net(mine));
+      found = _buildSection(month, mine, opening);
+      break;
+    }
 
-    if (filtered.isEmpty) {
-      setState(() {
+    if (!mounted) return;
+    setState(() {
+      if (found == null) {
         _noMoreData = true;
-        _loadingMore = false;
-      });
-      return;
-    }
-
-    // ⭐ Sort DESCENDING inside the month
-    filtered.sort((a, b) => b.effectiveDateEpoch.compareTo(a.effectiveDateEpoch));
-
-    // Continue running balance from last known balance
-    double runningBalance = _allRows.isNotEmpty
-        ? _allRows.last.balance
-        : 0;
-
-    // ⭐ Append at the BOTTOM
-    for (final p in filtered) {
-      final isDebit = p.transactionType == "debit";
-      runningBalance += isDebit ? p.amount : -p.amount;
-
-      _allRows.add(_RowData(payment: p, balance: runningBalance));
-    }
-
-    setState(() => _loadingMore = false);
+      } else {
+        _sections.add(found);
+      }
+      _loadingMore = false;
+    });
   }
 
+  // ------------------------------------------------------------------
+  // Actions
+  // ------------------------------------------------------------------
 
-  void _openAddPayment(_HeaderBundle header) async {
+  Future<void> _openAddPayment() async {
     await Navigator.push(
       context,
       MaterialPageRoute(
@@ -174,319 +234,531 @@ class _PaymentDetailPageState extends State<PaymentDetailPage> {
         ),
       ),
     );
-
-    setState(() => _future = _loadHeader());
+    if (mounted) setState(() {
+      _future = _load();
+    });
   }
 
-  void _openEditPayment(PaymentModel payment) async {
+  Future<void> _openEditPayment(PaymentModel payment) async {
     await Navigator.push(
       context,
-      MaterialPageRoute(
-        builder: (_) => PaymentFormPage(payment: payment),
-      ),
+      MaterialPageRoute(builder: (_) => PaymentFormPage(payment: payment)),
     );
-
-    setState(() => _future = _loadHeader());
+    if (mounted) setState(() {
+      _future = _load();
+    });
   }
 
-  String _exportLedger(_HeaderBundle header) {
+  String _csv(String s) =>
+      (s.contains(',') || s.contains('"') || s.contains('\n'))
+          ? '"${s.replaceAll('"', '""')}"'
+          : s;
+
+  String _exportLedger(_Header h) {
     final fmt = DateFormat("yyyy-MM-dd");
-    final buffer = StringBuffer();
+    final b = StringBuffer()
+      ..writeln("Tenant Ledger")
+      ..writeln("Tenant,${_csv(h.tenantName)}")
+      ..writeln("Unit,${_csv(h.unitName)}")
+      ..writeln("Balance shown = amount owed by tenant (negative = credit)")
+      ..writeln()
+      ..writeln("Date,Description,Charge,Payment,Balance");
 
-    buffer.writeln("Tenant Ledger");
-    buffer.writeln("Tenant: ${header.tenantName}");
-    buffer.writeln("Unit: ${header.unitName}");
-    buffer.writeln("");
-    buffer.writeln("Beginning Balance: ${header.beginningBalance}");
-    buffer.writeln("");
-    buffer.writeln("Date,Amount,Type,Balance");
-
-    for (final row in header.rows) {
-      final p = row.payment;
-      final date = fmt.format(
-        DateTime.fromMillisecondsSinceEpoch(
-          p.effectiveDateEpoch,
-          isUtc: true,
-        ),
-      );
-
-      final isDebit = p.transactionType == "debit";
-      final amt = isDebit ? p.amount : -p.amount;
-      final type = isDebit ? "${p.paymentType} (Charge)" : "${p.paymentType} (Payment)";
-
-      buffer.writeln("$date,$amt,$type,${row.balance.toStringAsFixed(2)}");
+    // Oldest month first, oldest entry first - the way a ledger reads.
+    for (final s in _sections.reversed) {
+      b.writeln(
+          "${DateFormat('yyyy-MM').format(s.month)}-01,Balance forward,,,${s.opening.toStringAsFixed(2)}");
+      for (final e in s.entriesAsc) {
+        final p = e.payment;
+        final desc = p.note.isEmpty ? p.paymentType : "${p.paymentType} - ${p.note}";
+        final charge = e.memo || !_isCharge(p) ? "" : p.amount.toStringAsFixed(2);
+        final paid = e.memo || _isCharge(p) ? "" : p.amount.toStringAsFixed(2);
+        final label = e.memo ? "$desc (deposit - not in balance)" : desc;
+        b.writeln(
+            "${fmt.format(_eff(p))},${_csv(label)},$charge,$paid,${e.balance.toStringAsFixed(2)}");
+      }
     }
-
-    return buffer.toString();
+    return b.toString();
   }
+
+  // ------------------------------------------------------------------
+  // UI
+  // ------------------------------------------------------------------
+
+  final NumberFormat _n = NumberFormat("#,##0.00");
+  String _money(double v) => v < 0 ? "-\$${_n.format(-v)}" : "\$${_n.format(v)}";
+
+  /// owes -> red, credit -> green, settled -> neutral
+  Color _balanceColor(double v) => v > 0.004
+      ? AppColors.danger
+      : v < -0.004
+      ? AppColors.positive
+      : AppColors.ink;
+
+  String _balanceLabel(double v) => v > 0.004
+      ? "Balance due"
+      : v < -0.004
+      ? "Credit on account"
+      : "Paid up";
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(title: const Text("Payment Details")),
-      body: FutureBuilder<_HeaderBundle>(
+    return ProfessionalTheme(
+      child: FutureBuilder<_Header>(
         future: _future,
         builder: (context, snap) {
-          if (!snap.hasData) {
-            return const Center(child: CircularProgressIndicator());
-          }
-
-          final header = snap.data!;
-          final fmt = NumberFormat("#,##0.00");
-
-          return ListView(
-            padding: const EdgeInsets.all(16),
-            children: [
-              // ⭐ HEADER CARD
-              Container(
-                padding: const EdgeInsets.all(16),
-                decoration: BoxDecoration(
-                  color: Colors.white,
-                  borderRadius: BorderRadius.circular(8),
-                  border: Border.all(color: Colors.grey.shade300),
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        const Text(
-                          "Lease Details",
-                          style: TextStyle(
-                            fontSize: 18,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        GestureDetector(
-                          onTap: () {
-                            Navigator.pushNamed(
-                              context,
-                              unitDetailsRoute,
-                              arguments: widget.unitId,
-                            );
-                          },
-                          child: const Icon(Icons.edit_note, color: Colors.blue),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 16),
-                    _headerRow("Unit", header.unitName),
-                    _headerRow("Tenant", header.tenantName),
-                    _headerRow("Rent", "\$${fmt.format(header.rent)}"),
-                    _headerRow("Lease End", header.leaseEnd),
-                    _headerRow(
-                      "Beginning Balance",
-                      "\$${fmt.format(header.beginningBalance)}",
-                    ),
-                  ],
-                ),
+          final header = snap.data;
+          return Scaffold(
+            backgroundColor: AppColors.bg,
+            appBar: AppBar(
+              title: const Text("Payment History"),
+              surfaceTintColor: Colors.transparent,
+              elevation: 0,
+              scrolledUnderElevation: 0,
+              bottom: const PreferredSize(
+                preferredSize: Size.fromHeight(1),
+                child: Divider(height: 1, color: AppColors.border),
               ),
-
-              const SizedBox(height: 20),
-
-              const Text(
-                "Payment History",
-                style: TextStyle(
-                  fontSize: 16,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-
-              const SizedBox(height: 10),
-
-              ..._allRows.map((row) {
-                final p = row.payment;
-                final date = DateFormat("MMM dd, yyyy").format(
-                  DateTime.fromMillisecondsSinceEpoch(
-                    p.effectiveDateEpoch,
-                    isUtc: true,
-                  ),
-                );
-
-                final isDebit = p.transactionType == "debit";
-                final color = isDebit ? Colors.red : Colors.green;
-
-                return GestureDetector(
-                  onTap: () => _openEditPayment(p),
-                  child: Container(
-                    padding: const EdgeInsets.all(12),
-                    margin: const EdgeInsets.only(bottom: 8),
-                    decoration: BoxDecoration(
-                      color: Colors.white,
-                      borderRadius: BorderRadius.circular(6),
-                      border: Border.all(color: Colors.grey.shade300),
-                    ),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(date,
-                                  style: const TextStyle(
-                                      fontWeight: FontWeight.w600)),
-                              const SizedBox(height: 4),
-                              Text(
-                                "${p.paymentType} • \$${fmt.format(p.amount)}",
-                                style: TextStyle(color: color),
-                              ),
-                              if (p.note.isNotEmpty)
-                                Padding(
-                                  padding: const EdgeInsets.only(top: 4),
-                                  child: Text(
-                                    p.note,
-                                    style: const TextStyle(
-                                      fontSize: 13,
-                                      color: Colors.black87,
-                                    ),
-                                  ),
-                                ),
-                            ],
-                          ),
-                        ),
-                        Column(
-                          crossAxisAlignment: CrossAxisAlignment.end,
-                          children: [
-                            Text(
-                              "\$${fmt.format(row.balance)}",
-                              style: TextStyle(
-                                fontSize: 16,
-                                fontWeight: FontWeight.bold,
-                                color: row.balance < 0
-                                    ? Colors.red
-                                    : Colors.black,
-                              ),
-                            ),
-                            const Text(
-                              "Balance",
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: Colors.black54,
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(width: 8),
-                        const Icon(Icons.chevron_right,
-                            color: Colors.black45),
-                      ],
-                    ),
-                  ),
-                );
-              }),
-              if (_noMoreData)
-                const Padding(
-                  padding: EdgeInsets.symmetric(vertical: 12),
-                  child: Center(
-                    child: Text(
-                      "No more data",
-                      style: TextStyle(fontSize: 13, color: Colors.black54),
-                    ),
-                  ),
-                )
-              else
-                Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 12),
-                  child: Center(
-                    child: ElevatedButton(
-                      onPressed: _loadingMore ? null : _loadPreviousMonth,
-                      child: _loadingMore
-                          ? const SizedBox(
-                        height: 18,
-                        width: 18,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                          : const Text("Load More"),
-                    ),
-                  ),
-                ),
-              const SizedBox(height: 40),
-            ],
-          );
-
-        },
-      ),
-
-      bottomNavigationBar: FutureBuilder<_HeaderBundle>(
-        future: _future,
-        builder: (context, snap) {
-          if (!snap.hasData) return const SizedBox.shrink();
-          final header = snap.data!;
-
-          return Container(
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: Colors.white,
-              border: Border(top: BorderSide(color: Colors.grey.shade300)),
             ),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                ActionChip(
-                  avatar: const Icon(Icons.attach_money, color: Colors.green),
-                  label: const Text("+Pay"),
-                  onPressed: () => _openAddPayment(header),
-                ),
-                ActionChip(
-                  avatar: const Icon(Icons.receipt_long, color: Colors.blue),
-                  label: const Text("Ledger"),
-                  onPressed: () {
-                    final csv = _exportLedger(header);
-                    exportCsv(
-                      csv,
-                      "ledger_${header.unitName}_${header.tenantName}.csv",
-                    );
-                  },
-                ),
-              ],
-            ),
+            body: header == null
+                ? (snap.hasError
+                ? Center(child: Text("Could not load ledger\n${snap.error}"))
+                : const Center(child: CircularProgressIndicator()))
+                : _body(header),
+            bottomNavigationBar: header == null ? null : _bottomBar(header),
           );
         },
       ),
     );
   }
 
-  Widget _headerRow(String label, String value) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 6),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+  Widget _body(_Header h) {
+    final current = _sections.first;
+    return Align(
+      alignment: Alignment.topCenter,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 760),
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(12, 14, 12, 24),
+          children: [
+            _summaryCard(h, current),
+            const SizedBox(height: 20),
+            for (final s in _sections) ..._sectionWidgets(s),
+            _footer(),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _openTenant(_Header h) {
+    Navigator.pushNamed(context, tenantCreationRoute, arguments: {
+      "tenantId": h.tenantId,
+      "leaseId": h.leaseId,
+      "mode": TenantPageMode.view,
+    });
+  }
+
+  Widget _summaryCard(_Header h, _MonthSection s) {
+    final bal = s.ending;
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: _cardDecoration(),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(label,
-              style: const TextStyle(fontSize: 14, color: Colors.black87)),
-          Text(value,
-              style: const TextStyle(
-                  fontSize: 14, fontWeight: FontWeight.w600)),
+          Row(
+            children: [
+              InkWell(
+                onTap: () => _openTenant(h),
+                child: Padding(
+                  padding: const EdgeInsets.only(right: 12),
+                  child: UserAvatar(
+                    url: h.photoUrl,
+                    radius: 24,
+                    backgroundColor: AppColors.primarySoft,
+                    fallback: const Icon(Icons.person, color: AppColors.primary),
+                  ),
+                ),
+              ),
+              Expanded(
+                child: InkWell(
+                  onTap: () => _openTenant(h),
+                  child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(h.tenantName,
+                        style: const TextStyle(
+                            fontSize: 18,
+                            fontWeight: FontWeight.w700,
+                            color: AppColors.ink)),
+                    const SizedBox(height: 2),
+                    Text(
+                      "${h.unitName} · Rent ${_money(h.rent)} · Lease ends ${h.leaseEnd}",
+                      style: const TextStyle(
+                          fontSize: 12.5, color: AppColors.muted),
+                    ),
+                  ],
+                ),
+                ),
+              ),
+              IconButton(
+                tooltip: "Lease details",
+                icon: const Icon(Icons.edit_note, color: AppColors.primary),
+                onPressed: () => Navigator.pushNamed(
+                  context,
+                  unitDetailsRoute,
+                  arguments: widget.unitId,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          Text(
+            _balanceLabel(bal).toUpperCase(),
+            style: const TextStyle(
+                fontSize: 11,
+                letterSpacing: 0.6,
+                fontWeight: FontWeight.w600,
+                color: AppColors.muted),
+          ),
+          const SizedBox(height: 2),
+          Text(
+            _money(bal.abs()),
+            style: TextStyle(
+                fontSize: 30,
+                fontWeight: FontWeight.w800,
+                color: _balanceColor(bal)),
+          ),
+          const SizedBox(height: 14),
+          const Divider(height: 1, color: AppColors.border),
+          const SizedBox(height: 12),
+          Text(
+            DateFormat("MMMM yyyy").format(s.month),
+            style: const TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: AppColors.muted),
+          ),
+          const SizedBox(height: 8),
+          _calcRow("Balance forward", s.opening),
+          _calcRow("+ Charges", s.charges, color: AppColors.danger),
+          _calcRow("− Payments & credits", s.payments,
+              color: AppColors.positive),
+          const Divider(height: 18, color: AppColors.border),
+          _calcRow("Ending balance", bal, bold: true, color: _balanceColor(bal)),
         ],
       ),
     );
   }
+
+  Widget _calcRow(String label, double value,
+      {Color? color, bool bold = false}) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 3),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: [
+          Text(label,
+              style: TextStyle(
+                  fontSize: 13.5,
+                  color: bold ? AppColors.ink : AppColors.body,
+                  fontWeight: bold ? FontWeight.w700 : FontWeight.w400)),
+          Text(_money(value),
+              style: TextStyle(
+                  fontSize: 13.5,
+                  fontWeight: bold ? FontWeight.w800 : FontWeight.w600,
+                  color: color ?? AppColors.ink)),
+        ],
+      ),
+    );
+  }
+
+  List<Widget> _sectionWidgets(_MonthSection s) {
+    final isFirst = identical(s, _sections.first);
+    return [
+      Padding(
+        padding: const EdgeInsets.only(bottom: 8, top: 4),
+        child: Row(
+          children: [
+            Expanded(
+              child: Text(
+                DateFormat("MMMM yyyy").format(s.month),
+                style: const TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w700,
+                    color: AppColors.ink),
+              ),
+            ),
+            if (!isFirst)
+              Text("Ending ${_money(s.ending)}",
+                  style: const TextStyle(fontSize: 12, color: AppColors.muted)),
+          ],
+        ),
+      ),
+      if (s.entriesAsc.isEmpty)
+        Container(
+          padding: const EdgeInsets.all(14),
+          margin: const EdgeInsets.only(bottom: 8),
+          decoration: _cardDecoration(),
+          child: const Text("No activity this month",
+              style: TextStyle(color: AppColors.muted, fontSize: 13)),
+        ),
+      // Newest first on screen; balances were computed oldest first.
+      for (final e in s.entriesAsc.reversed) _entryCard(e),
+      _forwardRow(s),
+      const SizedBox(height: 16),
+    ];
+  }
+
+  Widget _forwardRow(_MonthSection s) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      margin: const EdgeInsets.only(bottom: 4),
+      decoration: BoxDecoration(
+        color: AppColors.primarySoft,
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Row(
+        children: [
+          const Icon(Icons.subdirectory_arrow_right,
+              size: 16, color: AppColors.primaryDark),
+          const SizedBox(width: 8),
+          const Expanded(
+            child: Text("Balance forward",
+                style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: AppColors.primaryDark)),
+          ),
+          Text(_money(s.opening),
+              style: const TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w700,
+                  color: AppColors.primaryDark)),
+        ],
+      ),
+    );
+  }
+
+  Widget _entryCard(_Entry e) {
+    final p = e.payment;
+    final memo = e.memo;
+    final charge = _isCharge(p);
+    final date = DateFormat("MMM dd, yyyy").format(_eff(p));
+    final amountColor = memo
+        ? AppColors.muted
+        : (charge ? AppColors.danger : AppColors.positive);
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: 8),
+      decoration: _cardDecoration(),
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(12),
+          onTap: () => _openEditPayment(p),
+          child: Padding(
+            padding: const EdgeInsets.all(12),
+            child: Row(
+              children: [
+                Container(
+                  width: 34,
+                  height: 34,
+                  decoration: BoxDecoration(
+                    color: memo
+                        ? AppColors.border
+                        : (charge ? AppColors.dangerSoft : AppColors.positiveSoft),
+                    shape: BoxShape.circle,
+                  ),
+                  child: Icon(
+                    memo
+                        ? Icons.lock_outline
+                        : (charge ? Icons.receipt_long : Icons.south_west),
+                    size: 17,
+                    color: amountColor,
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        memo
+                            ? "${p.paymentType} (held)"
+                            : (charge ? "${p.paymentType} charge" : "${p.paymentType} payment"),
+                        style: const TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w600,
+                            color: AppColors.ink),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(date,
+                          style: const TextStyle(
+                              fontSize: 12, color: AppColors.muted)),
+                      if (p.note.isNotEmpty)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 2),
+                          child: Text(p.note,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                  fontSize: 12.5, color: AppColors.body)),
+                        ),
+                    ],
+                  ),
+                ),
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    Text(
+                      memo ? _money(p.amount) : "${charge ? '+' : '−'}${_money(p.amount)}",
+                      style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w700,
+                          color: amountColor),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      memo ? "Not in balance" : "Bal ${_money(e.balance)}",
+                      style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: memo ? AppColors.muted : _balanceColor(e.balance)),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _footer() {
+    if (_noMoreData) {
+      return const Padding(
+        padding: EdgeInsets.symmetric(vertical: 12),
+        child: Center(
+          child: Text("No earlier activity",
+              style: TextStyle(fontSize: 13, color: AppColors.muted)),
+        ),
+      );
+    }
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 8),
+      child: Center(
+        child: OutlinedButton.icon(
+          onPressed: _loadingMore ? null : _loadPreviousMonth,
+          icon: _loadingMore
+              ? const SizedBox(
+              height: 16,
+              width: 16,
+              child: CircularProgressIndicator(strokeWidth: 2))
+              : const Icon(Icons.history, size: 18),
+          label: const Text("Load earlier months"),
+        ),
+      ),
+    );
+  }
+
+  Widget _bottomBar(_Header h) {
+    return SafeArea(
+      child: Container(
+        padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
+        decoration: const BoxDecoration(
+          color: AppColors.surface,
+          border: Border(top: BorderSide(color: AppColors.border)),
+        ),
+        child: Row(
+          children: [
+            Expanded(
+              child: Tooltip(
+                message: "Record entry",
+                child: FilledButton(
+                  onPressed: _openAddPayment,
+                  child: const Icon(Icons.add_card, size: 22),
+                ),
+              ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Tooltip(
+                message: "Export ledger",
+                child: OutlinedButton(
+                  onPressed: () {
+                    exportCsv(
+                      _exportLedger(h),
+                      "ledger_${h.unitName}_${h.tenantName}.csv",
+                    );
+                  },
+                  child: const Icon(Icons.file_download_outlined, size: 22),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  BoxDecoration _cardDecoration() => BoxDecoration(
+    color: AppColors.surface,
+    borderRadius: BorderRadius.circular(12),
+    border: Border.all(color: AppColors.border),
+  );
 }
 
-class _RowData {
+class _Entry {
   final PaymentModel payment;
+
+  /// Balance owed immediately AFTER this entry.
   final double balance;
 
-  _RowData({required this.payment, required this.balance});
+  /// Reference-only row (e.g. security deposit): balance is unchanged.
+  final bool memo;
+  _Entry({required this.payment, required this.balance, this.memo = false});
 }
 
-class _HeaderBundle {
+class _MonthSection {
+  final DateTime month;
+  final double opening;
+
+  /// Oldest -> newest, balances already computed.
+  final List<_Entry> entriesAsc;
+
+  _MonthSection(
+      {required this.month, required this.opening, required this.entriesAsc});
+
+  double get ending => entriesAsc.isEmpty ? opening : entriesAsc.last.balance;
+
+  double get charges => entriesAsc
+      .where((e) => !e.memo && e.payment.transactionType == "debit")
+      .fold(0.0, (s, e) => s + e.payment.amount);
+
+  double get payments => entriesAsc
+      .where((e) => !e.memo && e.payment.transactionType != "debit")
+      .fold(0.0, (s, e) => s + e.payment.amount);
+}
+
+class _Header {
   final String unitName;
   final String tenantName;
-  final String tenantPhone;
+  final String tenantId;
+  final String leaseId;
+  final String photoUrl;
   final double rent;
   final String leaseEnd;
-  final double beginningBalance;
-  final List<_RowData> rows;
 
-  _HeaderBundle({
+  _Header({
     required this.unitName,
     required this.tenantName,
-    required this.tenantPhone,
+    required this.tenantId,
+    required this.leaseId,
+    required this.photoUrl,
     required this.rent,
     required this.leaseEnd,
-    required this.beginningBalance,
-    required this.rows,
   });
 }

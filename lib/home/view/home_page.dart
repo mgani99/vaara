@@ -6,6 +6,10 @@ import 'package:my_app/session/app_data.dart';
 import 'package:my_app/session/user_role.dart';
 import 'package:my_app/home/controller/navbar_controller.dart';
 import 'package:my_app/route/route_constants.dart';
+import 'package:my_app/home/view/app_bottom_nav.dart';
+import 'package:my_app/theme/app_colors.dart';
+import 'package:my_app/theme/brand_header.dart';
+import 'package:my_app/messaging/service/push_service.dart';
 
 class HomePage extends StatefulWidget {
   const HomePage({super.key});
@@ -22,8 +26,9 @@ class _HomePageState extends State<HomePage> {
     // Load user profile if needed
     WidgetsBinding.instance.addPostFrameCallback((_) {
       final session = context.read<AppSession>();
-      session.ensureUserLoaded();
-
+      Future<void>.sync(() => session.ensureUserLoaded()).whenComplete(() {
+        if (mounted) PushService.instance.start(context);
+      });
     });
 
   }
@@ -40,58 +45,23 @@ class _HomePageState extends State<HomePage> {
       );
     }
 
-    return Scaffold(
-      backgroundColor: Colors.white,
-      body: nav.getPages(session)[nav.selectedIndex],
+    final tabs = nav.destinations(session);
 
-      bottomNavigationBar: BottomNavigationBar(
+    return Scaffold(
+      backgroundColor: AppColors.bg,
+      // Keeps every tab clear of the status bar / Dynamic Island / camera
+      // cut-out (Android 15 draws edge to edge). The bottom bar handles the
+      // gesture area itself.
+      body: SafeArea(
+        top: false,
+        bottom: false,
+        child: tabs[nav.selectedIndex].page,
+      ),
+      bottomNavigationBar: AppBottomNav(
+        items: tabs,
         currentIndex: nav.selectedIndex,
         onTap: nav.onTap,
-        type: BottomNavigationBarType.fixed,
-        selectedItemColor: Colors.black,
-        unselectedItemColor: Colors.black54,
-        items: _navItemsForRole(parseRole(session.activeRole!)),
       ),
-    );
-  }
-
-  List<BottomNavigationBarItem> _navItemsForRole(UserRole role) {
-    switch (role) {
-      case UserRole.landlord:
-        return [
-          _item(Icons.home, "Home"),
-          _item(Icons.home_work, "Properties"),
-          _item(Icons.attach_money, "Rents"),
-          _item(Icons.account_balance_wallet, "Finance"),
-          _item(Icons.person, "Profile"),
-        ];
-
-      case UserRole.tenant:
-        return [
-          _item(Icons.home, "Home"),
-          _item(Icons.receipt_long, "Rents"),
-          _item(Icons.person, "Profile"),
-        ];
-
-      case UserRole.contractor:
-        return [
-          _item(Icons.home, "Home"),
-          _item(Icons.build, "Repairs"),
-          _item(Icons.person, "Profile"),
-        ];
-
-      default:
-        return [
-          _item(Icons.home, "Home"),
-          _item(Icons.person, "Profile"),
-        ];
-    }
-  }
-
-  BottomNavigationBarItem _item(IconData icon, String label) {
-    return BottomNavigationBarItem(
-      icon: Icon(icon),
-      label: label,
     );
   }
 }

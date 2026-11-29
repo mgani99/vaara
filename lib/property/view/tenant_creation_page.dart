@@ -1,29 +1,38 @@
+import 'package:my_app/payments/view/rent_charge_prompt.dart';
 import 'dart:io' as io;
-import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:my_app/profile/view/user_avatar.dart';
+import 'package:my_app/tenant/service/tenant_photo.dart';
 import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:provider/provider.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import 'package:my_app/property/domain/property_model.dart';
 import 'package:my_app/property/service/tenant_service.dart';
 import 'package:my_app/session/app_data.dart';
+import 'package:my_app/theme/app_colors.dart';
 import '../../screens/view_util.dart';
 
 enum TenantPageMode { create, edit, view }
 
+/// Add, view or edit one person on a lease: contact details and their role.
 class TenantCreationPage extends StatefulWidget {
   final String tenantId;
   final String leaseId;
   final TenantPageMode mode;
+
+  /// Name / email / phone to start the form with (e.g. from an applicant).
+  final Map<String, String>? prefill;
 
   const TenantCreationPage({
     super.key,
     required this.tenantId,
     required this.leaseId,
     required this.mode,
+    this.prefill,
   });
 
   @override
@@ -31,484 +40,682 @@ class TenantCreationPage extends StatefulWidget {
 }
 
 class _TenantCreationPageState extends State<TenantCreationPage> {
-  bool financialOpen = false;
+  static const _holder = 'Lease Holder';
+  static const _occupant = 'Occupant';
 
-  io.File? dlImageFile;
-  Uint8List? dlImageBytes;
-  String dlImageUrl = "";
-  ImageProvider? dlImage;
+  final _form = GlobalKey<FormState>();
+  final _name = TextEditingController();
+  final _email = TextEditingController();
+  final _phone = TextEditingController();
 
-  String tenantRole = "Lease Holder";   // default
+  late bool _readOnly;
+  bool _saving = false;
+  String _role = _holder;
 
+  // App invitation. When adding someone: send one with the save. Otherwise the
+  // current state of their invitation: none | invited | joined | declined.
+  bool _invite = false;
+  String _inviteStatus = 'none';
+  bool _inviteLoaded = false;
+  bool _inviteBusy = false;
 
-  final TextEditingController nameController = TextEditingController();
-  final TextEditingController emailController = TextEditingController();
-  final TextEditingController phoneController = TextEditingController();
+  io.File? _photoFile;
+  ImageProvider? _photo;
+  String _photoUrl = '';
 
-  final TextEditingController bankController = TextEditingController();
-  final TextEditingController accountController = TextEditingController();
-  final TextEditingController zelleController = TextEditingController();
+  bool get _isCreate => widget.mode == TenantPageMode.create;
 
-  late bool isReadOnly;
-
-  bool get isCreate => widget.mode == TenantPageMode.create;
-
-  late LeaseDetailsModel lease;
   @override
   void initState() {
     super.initState();
+    _readOnly = widget.mode == TenantPageMode.view;
 
-    isReadOnly = widget.mode == TenantPageMode.view;
+    final s = context.read<AppSession>();
+    final lease = s.currentLeaseCache[widget.leaseId];
 
-    if (!isCreate) {
-      _loadExistingTenant();
-      financialOpen = true;
+    if (_isCreate) {
+      _name.text = widget.prefill?['name'] ?? '';
+      _email.text = widget.prefill?['email'] ?? '';
+      _phone.text = widget.prefill?['phone'] ?? '';
+      // The face taken from the applicant's ID.
+      _photoUrl = widget.prefill?['photoUrl'] ?? '';
+      if (_photoUrl.isNotEmpty) _photo = NetworkImage(_photoUrl);
+      // The first person on a lease is the lease holder; the rest are
+      // occupants until you say otherwise.
+      _role = (lease == null || lease.tenantIds.isEmpty) ? _holder : _occupant;
+      // Invite by default when the lease is in force or about to start.
+      if (lease != null && !(lease.startDateEpoch == 0 && lease.endDateEpoch == 0)) {
+        final soon = DateTime.now().add(const Duration(days: 30));
+        _invite = DateTime.fromMillisecondsSinceEpoch(lease.startDateEpoch)
+            .isBefore(soon);
+      }
+      return;
+    }
+
+    final t = s.tenantCache[widget.tenantId];
+    if (t != null) {
+      _name.text = t.name;
+      _email.text = t.email;
+      _phone.text = t.phone;
+      _photoUrl = tenantPhotoUrl(s, t);
+      if (_photoUrl.isNotEmpty) _photo = NetworkImage(_photoUrl);
+    }
+    _role = lease?.tenantRoles[widget.tenantId] ?? _holder;
+    _loadInvite();
+  }
+
+  // ---------------------------------------------------------------
+  // invitation
+  // ---------------------------------------------------------------
+  LeaseDetailsModel? get _lease {
+    if (widget.leaseId.isEmpty) return null;
+    return context.read<AppSession>().currentLeaseCache[widget.leaseId];
+  }
+
+  bool get _emailOk =>
+      RegExp(r'^[^@\s]+@[^@\s]+\.[^@\s]+$').hasMatch(_email.text.trim());
+
+  Future<void> _loadInvite() async {
+    final lease = _lease;
+    final email = _email.text.trim();
+    if (lease == null || email.isEmpty) {
+      if (mounted) setState(() => _inviteLoaded = true);
+      return;
+    }
+    try {
+      final s = context.read<AppSession>();
+      final found = await context.read<TenantService>().inviteFor(
+          orgId: s.activeOrgId!, unitId: lease.unitId, email: email);
+      if (!mounted) return;
+      setState(() {
+        _inviteStatus = found == null ? 'none' : TenantService.inviteStatus(found);
+        _inviteLoaded = true;
+      });
+    } catch (_) {
+      if (mounted) setState(() => _inviteLoaded = true);
     }
   }
 
-  void _loadExistingTenant() {
-    final session = context.read<AppSession>();
-    final tenant = session.tenantCache[widget.tenantId];
-    lease = session.currentLeaseCache[widget.leaseId]!;
-    if (tenant == null) return;
-
-    nameController.text = tenant.name;
-    emailController.text = tenant.email;
-    phoneController.text = tenant.phone;
-
-    bankController.text = tenant.bankName ?? "";
-    accountController.text = tenant.accountNumber ?? "";
-    zelleController.text = tenant.zelleId ?? "";
-
-    dlImageUrl = tenant.dlImageUrl;
-
-    if (dlImageUrl.isNotEmpty) {
-      dlImage = NetworkImage(dlImageUrl);
-    }
-    // 🔥 Load role from lease
-    if (lease != null) {
-      tenantRole = lease.tenantRoles[widget.tenantId] ?? "Lease Holder";
+  Future<void> _sendInviteNow() async {
+    final lease = _lease;
+    final existing = context.read<AppSession>().tenantCache[widget.tenantId];
+    if (lease == null || existing == null) return;
+    setState(() => _inviteBusy = true);
+    try {
+      final s = context.read<AppSession>();
+      await context.read<TenantService>().inviteTenant(
+            orgId: s.activeOrgId!,
+            tenant: existing,
+            propertyId: lease.propertyId,
+            unitId: lease.unitId,
+            inviter: s.user?.fullName,
+            inviterEmail: s.user?.email,
+          );
+      await _loadInvite();
+    } catch (e) {
+      _snack('Could not send the invitation: $e');
+    } finally {
+      if (mounted) setState(() => _inviteBusy = false);
     }
   }
 
+  Future<void> _cancelInviteNow() async {
+    final lease = _lease;
+    if (lease == null) return;
+    setState(() => _inviteBusy = true);
+    try {
+      final s = context.read<AppSession>();
+      await context.read<TenantService>().cancelInvite(
+          orgId: s.activeOrgId!, unitId: lease.unitId, email: _email.text);
+      await _loadInvite();
+    } catch (e) {
+      _snack('Could not cancel the invitation: $e');
+    } finally {
+      if (mounted) setState(() => _inviteBusy = false);
+    }
+  }
 
   @override
-  Widget build(BuildContext context) {
-    final session = context.watch<AppSession>();
+  void dispose() {
+    _name.dispose();
+    _email.dispose();
+    _phone.dispose();
+    super.dispose();
+  }
 
-    final String title =
-    isCreate ? "New Tenant" : isReadOnly ? "Tenant Details" : "Edit Tenant";
+  // ---------------------------------------------------------------
+  // build
+  // ---------------------------------------------------------------
+  @override
+  Widget build(BuildContext context) {
+    final title = _isCreate
+        ? 'Add tenant'
+        : (_readOnly ? 'Tenant' : 'Edit tenant');
+    final canRemove = !_isCreate && widget.leaseId.isNotEmpty;
 
     return Scaffold(
-      backgroundColor: Colors.grey.shade100,
+      backgroundColor: AppColors.bg,
       appBar: AppBar(
         title: Text(title),
+        elevation: 0,
+        scrolledUnderElevation: 0,
         actions: [
-          if (!isCreate && isReadOnly)
+          if (!_isCreate && _readOnly)
             IconButton(
-              icon: const Icon(Icons.edit),
-              onPressed: () {
-                setState(() => isReadOnly = false);
-              },
+              tooltip: 'Edit',
+              icon: const Icon(Icons.edit_outlined),
+              onPressed: () => setState(() => _readOnly = false),
             ),
-
-          if (!isCreate && !isReadOnly)
+          if (canRemove)
             IconButton(
-              icon: const Icon(Icons.delete, color: Colors.red),
-              onPressed: () async {
-                final tenant = session.tenantCache[widget.tenantId];
-                if (tenant != null) {
-                  await _softDeleteTenantFromLease(tenant);
-                }
-              },
+              tooltip: 'Remove from lease',
+              icon: const Icon(Icons.person_remove_outlined,
+                  color: AppColors.danger),
+              onPressed: _confirmRemove,
             ),
         ],
       ),
-
-      body: ListView(
-        padding: EdgeInsets.zero,
-        children: [
-          const SizedBox(height: 12),
-          _buildContactInfoCard(),
-          const SizedBox(height: 12),
-          _buildFinancialSection(),
-          const SizedBox(height: 20),
-
-          if (!isReadOnly)
-            _buildSaveButton(session),
-
-          const SizedBox(height: 20),
-        ],
-      ),
-    );
-  }
-
-  // CONTACT INFO
-  Widget _buildContactInfoCard() {
-    return Container(
-      margin: const EdgeInsets.symmetric(horizontal: 20),
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(12),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Center(
-            child: GestureDetector(
-              onTap: isReadOnly ? null : _pickDLImage,
-              child: ClipOval(
-                child: Container(
-                  width: 90,
-                  height: 90,
-                  color: Colors.blue.shade100,
-                  child: dlImage == null
-                      ? Icon(Icons.camera_alt,
-                      size: 32, color: Colors.blue.shade700)
-                      : Image(image: dlImage!, fit: BoxFit.cover),
-                ),
-              ),
-            ),
-          ),
-          const SizedBox(height: 16),
-
-          _inputField(
-            label: "Full Name *",
-            controller: nameController,
-            required: true,
-            readOnly: isReadOnly,
-          ),
-          const SizedBox(height: 12),
-
-          _inputField(
-            label: "Email *",
-            controller: emailController,
-            required: true,
-            readOnly: isReadOnly,
-            inputFormatters: [EmailFormatter()],
-            keyboardType: TextInputType.emailAddress,
-          ),
-          const SizedBox(height: 12),
-
-          _inputField(
-            label: "Phone",
-            controller: phoneController,
-            readOnly: isReadOnly,
-            inputFormatters: [PhoneFormatter()],
-            keyboardType: TextInputType.phone,
-          ),
-          const SizedBox(height: 16),
-
-          Text(
-            "Tenant Role",
-            style: const TextStyle(
-              fontSize: 14,
-              fontWeight: FontWeight.bold,
-              color: Colors.black54,
-            ),
-          ),
-
-          const SizedBox(height: 6),
-
-          Row(
-            children: [
-              ChoiceChip(
-                label: const Text("Lease Holder"),
-                selected: tenantRole == "Lease Holder",
-                onSelected: isReadOnly ? null : (_) {
-                  setState(() => tenantRole = "Lease Holder");
-                },
-              ),
-              const SizedBox(width: 10),
-              ChoiceChip(
-                label: const Text("Occupant"),
-                selected: tenantRole == "Occupant",
-                onSelected: isReadOnly ? null : (_) {
-                  setState(() => tenantRole = "Occupant");
-                },
-              ),
-            ],
-          ),
-
-        ],
-      ),
-    );
-  }
-
-  // FINANCIAL SECTION
-  Widget _buildFinancialSection() {
-    return _sectionBox(
-      title: "Financial Info",
-      child: financialOpen
-          ? Column(
-        children: [
-          _inputField(
-            label: "Bank Name",
-            controller: bankController,
-            readOnly: isReadOnly,
-          ),
-          const SizedBox(height: 12),
-
-          _inputField(
-            label: "Account Number",
-            controller: accountController,
-            readOnly: isReadOnly,
-          ),
-          const SizedBox(height: 12),
-
-          _inputField(
-            label: "Zelle ID",
-            controller: zelleController,
-            readOnly: isReadOnly,
-          ),
-        ],
-      )
-          : const SizedBox.shrink(),
-      trailing: _chevron(financialOpen, () {
-        setState(() => financialOpen = !financialOpen);
-      }),
-      onToggle: () => setState(() => financialOpen = !financialOpen),
-    );
-  }
-
-  Widget _sectionBox({
-    required String title,
-    required Widget child,
-    required Widget trailing,
-    required VoidCallback onToggle,
-  }) {
-    final bool isOpen = child is! SizedBox;
-
-    return Container(
-      margin: const EdgeInsets.symmetric(horizontal: 20),
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(12),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: onToggle,
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      body: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 560),
+          child: Form(
+            key: _form,
+            child: ListView(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 32),
               children: [
-                Text(
-                  title,
-                  style: const TextStyle(
-                    fontSize: 16,
-                    fontWeight: FontWeight.bold,
-                    color: Colors.black87,
+                _contactCard(),
+                const SizedBox(height: 12),
+                _roleCard(),
+                if (_lease != null) ...[
+                  const SizedBox(height: 12),
+                  _inviteCard(),
+                ],
+                if (_readOnly && _hasContactActions) ...[
+                  const SizedBox(height: 12),
+                  _actions(),
+                ],
+                if (!_readOnly) ...[
+                  const SizedBox(height: 20),
+                  FilledButton(
+                    style: FilledButton.styleFrom(
+                        minimumSize: const Size.fromHeight(48)),
+                    onPressed: _saving ? null : _save,
+                    child: _saving
+                        ? const SizedBox(
+                            width: 20,
+                            height: 20,
+                            child: CircularProgressIndicator(strokeWidth: 2))
+                        : Text(_isCreate ? 'Add tenant' : 'Save changes'),
                   ),
-                ),
-                trailing,
+                ],
               ],
             ),
           ),
-          if (isOpen) const SizedBox(height: 6),
-          child,
+        ),
+      ),
+    );
+  }
+
+  bool get _hasContactActions =>
+      _phone.text.trim().isNotEmpty || _email.text.trim().isNotEmpty;
+
+  Widget _contactCard() {
+    return _card(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Center(child: _avatar()),
+          const SizedBox(height: 16),
+          _field('Full name', _name,
+              required: true, textCapitalization: TextCapitalization.words),
+          const SizedBox(height: 12),
+          _field('Email', _email,
+              required: true,
+              keyboard: TextInputType.emailAddress,
+              formatters: [EmailFormatter()],
+              validator: (v) {
+                final t = (v ?? '').trim();
+                if (t.isEmpty) return 'Required';
+                final ok = RegExp(r'^[^@\s]+@[^@\s]+\.[^@\s]+$').hasMatch(t);
+                return ok ? null : 'Enter a valid email';
+              }),
+          const SizedBox(height: 12),
+          _field('Phone', _phone,
+              keyboard: TextInputType.phone, formatters: [PhoneFormatter()]),
         ],
       ),
     );
   }
 
-  // SAVE BUTTON
-  Widget _buildSaveButton(AppSession session) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 20),
-      child: ElevatedButton(
-        style: ElevatedButton.styleFrom(
-          minimumSize: const Size(double.infinity, 48),
-        ),
-        onPressed: () => _saveTenant(session),
-        child: Text(isCreate ? "Save Tenant" : "Save Changes"),
+  Widget _avatar() {
+    final initials = _name.text.trim().isEmpty
+        ? null
+        : _name.text
+            .trim()
+            .split(RegExp(r'\s+'))
+            .take(2)
+            .map((p) => p[0].toUpperCase())
+            .join();
+    return GestureDetector(
+      onTap: (_readOnly || kIsWeb) ? null : _pickPhoto,
+      child: Stack(
+        children: [
+          CircleAvatar(
+            radius: 44,
+            backgroundColor: AppColors.primarySoft,
+            backgroundImage: _photoFile != null ? _photo : null,
+            child: _photoFile != null
+                ? null
+                : _photoUrl.isNotEmpty
+                    // Network pictures go through UserAvatar: on web a plain
+                    // NetworkImage of a Storage URL is blocked by CORS.
+                    ? UserAvatar(
+                        url: _photoUrl,
+                        radius: 44,
+                        backgroundColor: AppColors.primarySoft,
+                        fallback: const Icon(Icons.person_outline,
+                            size: 36, color: AppColors.primary))
+                    : (initials != null
+                    ? Text(initials,
+                        style: const TextStyle(
+                            fontSize: 26,
+                            fontWeight: FontWeight.w800,
+                            color: AppColors.primary))
+                    : const Icon(Icons.person_outline,
+                        size: 36, color: AppColors.primary)),
+          ),
+          if (!_readOnly && !kIsWeb)
+            const Positioned(
+              right: 0,
+              bottom: 0,
+              child: CircleAvatar(
+                radius: 14,
+                backgroundColor: AppColors.primary,
+                child: Icon(Icons.camera_alt, size: 15, color: Colors.white),
+              ),
+            ),
+        ],
       ),
     );
   }
 
-  // INPUT FIELD
-  Widget _inputField({
-    required String label,
-    required TextEditingController controller,
-    bool required = false,
-    bool readOnly = false,
-    List<TextInputFormatter>? inputFormatters,
-    TextInputType? keyboardType,
-  }) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+  Widget _roleCard() {
+    return _card(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text('Role on this lease',
+              style: TextStyle(
+                  fontSize: 15, fontWeight: FontWeight.w800, color: AppColors.ink)),
+          const SizedBox(height: 10),
+          SegmentedButton<String>(
+            showSelectedIcon: false,
+            segments: const [
+              ButtonSegment(value: _holder, label: Text('Lease holder')),
+              ButtonSegment(value: _occupant, label: Text('Occupant')),
+            ],
+            selected: {_role},
+            onSelectionChanged:
+                _readOnly ? null : (v) => setState(() => _role = v.first),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            _role == _holder
+                ? 'Signs the lease and is responsible for the rent.'
+                : 'Lives in the unit but is not responsible for the rent.',
+            style: const TextStyle(fontSize: 12.5, color: AppColors.muted),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _inviteCard() {
+    const title = Text('App access',
+        style: TextStyle(
+            fontSize: 15, fontWeight: FontWeight.w800, color: AppColors.ink));
+    const note = 'They will see the invitation when they sign up or sign in '
+        'with this email address. Nothing is emailed.';
+
+    // --- adding someone: send with the save ---
+    if (_isCreate) {
+      return _card(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            title,
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Invite to the app'),
+              subtitle: Text(
+                  _emailOk
+                      ? note
+                      : 'Enter an email address to invite them.',
+                  style: const TextStyle(fontSize: 12.5)),
+              value: _invite && _emailOk,
+              onChanged: _emailOk ? (v) => setState(() => _invite = v) : null,
+            ),
+          ],
+        ),
+      );
+    }
+
+    // --- existing tenant: show the state, allow invite / cancel ---
+    final (label, color) = switch (_inviteStatus) {
+      'joined' => ('Joined the app', AppColors.positive),
+      'invited' => ('Invited, not joined yet', AppColors.warning),
+      'declined' => ('Declined the invitation', AppColors.danger),
+      _ => ('Not invited', AppColors.muted),
+    };
+
+    return _card(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          title,
+          const SizedBox(height: 8),
+          if (!_inviteLoaded)
+            const LinearProgressIndicator(minHeight: 2)
+          else ...[
+            Row(
+              children: [
+                Icon(Icons.circle, size: 10, color: color),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(label,
+                      style: TextStyle(
+                          fontSize: 14, fontWeight: FontWeight.w600, color: color)),
+                ),
+                if (!_inviteBusy && _emailOk && _inviteStatus != 'joined') ...[
+                  if (_inviteStatus == 'invited')
+                    TextButton(
+                        onPressed: _cancelInviteNow,
+                        child: const Text('Cancel invite'))
+                  else
+                    TextButton(
+                        onPressed: _sendInviteNow,
+                        child: Text(_inviteStatus == 'declined'
+                            ? 'Invite again'
+                            : 'Send invite')),
+                ],
+                if (_inviteBusy)
+                  const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2)),
+              ],
+            ),
+            if (_inviteStatus != 'joined')
+              Text(
+                  _emailOk
+                      ? note
+                      : 'Add an email address to invite this person.',
+                  style: const TextStyle(fontSize: 12.5, color: AppColors.muted)),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _actions() {
+    final phone = _phone.text.replaceAll(RegExp(r'[^\d+]'), '');
+    final email = _email.text.trim();
+    return Row(
       children: [
-        Text(
-          label,
-          style: const TextStyle(
-            fontSize: 14,
-            fontWeight: FontWeight.bold,
-            color: Colors.black54,
-          ),
-        ),
-        const SizedBox(height: 6),
-        TextField(
-          controller: controller,
-          readOnly: readOnly,
-          keyboardType: keyboardType,
-          inputFormatters: inputFormatters,
-          decoration: InputDecoration(
-            isDense: true,
-            border: const OutlineInputBorder(),
-            errorText: required && controller.text.isEmpty ? "Required" : null,
-          ),
-        ),
+        if (phone.isNotEmpty) ...[
+          Expanded(child: _action(Icons.phone_outlined, 'Call', 'tel:$phone')),
+          const SizedBox(width: 8),
+          Expanded(child: _action(Icons.sms_outlined, 'Text', 'sms:$phone')),
+        ],
+        if (phone.isNotEmpty && email.isNotEmpty) const SizedBox(width: 8),
+        if (email.isNotEmpty)
+          Expanded(child: _action(Icons.mail_outline, 'Email', 'mailto:$email')),
       ],
     );
   }
 
-  Widget _chevron(bool open, VoidCallback onTap) {
-    return GestureDetector(
-      onTap: onTap,
-      child: Icon(
-        open ? Icons.expand_less : Icons.expand_more,
-        size: 22,
-        color: Colors.black54,
+  Widget _action(IconData icon, String label, String uri) {
+    return OutlinedButton.icon(
+      style: OutlinedButton.styleFrom(minimumSize: const Size(0, 44)),
+      icon: Icon(icon, size: 18),
+      label: Text(label),
+      onPressed: () async {
+        try {
+          await launchUrl(Uri.parse(uri),
+              mode: LaunchMode.externalApplication);
+        } catch (_) {}
+      },
+    );
+  }
+
+  // ---------------------------------------------------------------
+  // photo
+  // ---------------------------------------------------------------
+  Future<void> _pickPhoto() async {
+    final picked = await ImagePicker().pickImage(source: ImageSource.gallery);
+    if (picked == null) return;
+    setState(() {
+      _photoFile = io.File(picked.path);
+      _photo = FileImage(_photoFile!);
+    });
+  }
+
+  // ---------------------------------------------------------------
+  // save
+  // ---------------------------------------------------------------
+  void _snack(String t) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(t)));
+  }
+
+  Future<void> _save() async {
+    if (!(_form.currentState?.validate() ?? false)) return;
+
+    final session = context.read<AppSession>();
+    final service = context.read<TenantService>();
+    final orgId = session.activeOrgId!;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    setState(() => _saving = true);
+
+    try {
+      final lease = widget.leaseId.isEmpty
+          ? null
+          : session.currentLeaseCache[widget.leaseId];
+
+      TenantModel tenant;
+      if (_isCreate) {
+        final created = TenantModel(
+          tenantId: '',
+          orgId: orgId,
+          name: _name.text.trim(),
+          email: _email.text.trim(),
+          phone: _phone.text.trim(),
+          createdAt: now,
+        );
+        final id = await service.createTenant(created);
+        tenant = created.copyWith(tenantId: id);
+      } else {
+        final existing = session.tenantCache[widget.tenantId];
+        if (existing == null) {
+          _snack('This tenant could not be found.');
+          return;
+        }
+        // The invitation is tied to the email address: a changed address
+        // withdraws the old one (invite the new address afterwards).
+        if (lease != null &&
+            existing.email.trim().toLowerCase() !=
+                _email.text.trim().toLowerCase()) {
+          try {
+            await service.cancelInvite(
+                orgId: orgId, unitId: lease.unitId, email: existing.email);
+          } catch (_) {}
+        }
+        // Bank and Zelle details already on file are left untouched.
+        tenant = existing.copyWith(
+          name: _name.text.trim(),
+          email: _email.text.trim(),
+          phone: _phone.text.trim(),
+        );
+      }
+
+      // A photo that came from the ID (not picked from the gallery) is kept
+      // as the tenant's picture too.
+      if (_photoFile == null && _photoUrl.isNotEmpty && tenant.dlImageUrl.isEmpty) {
+        tenant = tenant.copyWith(dlImageUrl: _photoUrl);
+      }
+      if (_photoFile != null && !kIsWeb) {
+        try {
+          final url = await service.uploadDLImage(
+              orgId: orgId, tenantId: tenant.tenantId, file: _photoFile!);
+          tenant = tenant.copyWith(dlImageUrl: url);
+        } catch (_) {
+          _snack('The details were saved, but the photo could not be uploaded.');
+        }
+      }
+
+      if (_isCreate) {
+        // createTenant already wrote the details; this adds the photo URL.
+        if (tenant.dlImageUrl.isNotEmpty) await service.updateTenant(tenant);
+      } else {
+        await service.updateTenant(tenant);
+      }
+      session.updateTenantInCache(tenant);
+
+      if (lease != null) {
+        final ids = lease.tenantIds.contains(tenant.tenantId)
+            ? lease.tenantIds
+            : [...lease.tenantIds, tenant.tenantId];
+        final roles = Map<String, String>.from(lease.tenantRoles)
+          ..[tenant.tenantId] = _role;
+        final updated = lease.copyWith(
+          tenantIds: ids,
+          tenantRoles: roles,
+          updatedAt: now,
+        );
+        await session.leaseRepo.updateLease(updated);
+        session.updateLeaseInCache(updated);
+        // First tenant on the lease: add this month's rent charge now instead
+        // of waiting for the nightly job.
+        if (lease.tenantIds.isEmpty && mounted) {
+          await setUpRentCharges(context, updated);
+        }
+      }
+
+      if (_isCreate && _invite && _emailOk && lease != null) {
+        try {
+          await service.inviteTenant(
+            orgId: orgId,
+            tenant: tenant,
+            propertyId: lease.propertyId,
+            unitId: lease.unitId,
+            inviter: session.user?.fullName,
+            inviterEmail: session.user?.email,
+          );
+          _snack('Added ${tenant.name} and sent an app invitation.');
+        } catch (e) {
+          _snack('Added ${tenant.name}, but the invitation failed: $e');
+        }
+      }
+
+      if (mounted) Navigator.pop(context, _isCreate ? 'tenant_added' : 'tenant_updated');
+    } catch (e) {
+      _snack('Could not save: $e');
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  // ---------------------------------------------------------------
+  // remove from lease
+  // ---------------------------------------------------------------
+  Future<void> _confirmRemove() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Remove from lease?'),
+        content: Text(
+            '${_name.text.trim().isEmpty ? 'This person' : _name.text.trim()} '
+            'will no longer be on this lease. Their payment history is kept.'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancel')),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: AppColors.danger),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Remove'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+
+    final session = context.read<AppSession>();
+    final lease = session.currentLeaseCache[widget.leaseId];
+    if (lease == null) return;
+    try {
+      try {
+        await context.read<TenantService>().cancelInvite(
+            orgId: session.activeOrgId!,
+            unitId: lease.unitId,
+            email: _email.text);
+      } catch (_) {}
+      final ids = lease.tenantIds.where((id) => id != widget.tenantId).toList();
+      final roles = Map<String, String>.from(lease.tenantRoles)
+        ..remove(widget.tenantId);
+      final updated = lease.copyWith(
+        tenantIds: ids,
+        tenantRoles: roles,
+        updatedAt: DateTime.now().millisecondsSinceEpoch,
+      );
+      await session.leaseRepo.updateLease(updated);
+      session.updateLeaseInCache(updated);
+      if (mounted) Navigator.pop(context, 'tenant_removed');
+    } catch (e) {
+      _snack('Could not remove the tenant: $e');
+    }
+  }
+
+  // ---------------------------------------------------------------
+  // small pieces
+  // ---------------------------------------------------------------
+  Widget _field(
+    String label,
+    TextEditingController c, {
+    bool required = false,
+    TextInputType? keyboard,
+    List<TextInputFormatter>? formatters,
+    TextCapitalization textCapitalization = TextCapitalization.none,
+    String? Function(String?)? validator,
+  }) {
+    return TextFormField(
+      controller: c,
+      readOnly: _readOnly,
+      keyboardType: keyboard,
+      inputFormatters: formatters,
+      textCapitalization: textCapitalization,
+      onChanged: (_) => setState(() {}),
+      validator: validator ??
+          (required
+              ? (v) => (v ?? '').trim().isEmpty ? 'Required' : null
+              : null),
+      decoration: InputDecoration(
+        labelText: label,
+        isDense: true,
+        filled: _readOnly,
+        fillColor: AppColors.bg,
+        border: const OutlineInputBorder(),
       ),
     );
   }
 
-  // PICK IMAGE
-  void _pickDLImage() async {
-    final picker = ImagePicker();
-    final picked = await picker.pickImage(source: ImageSource.gallery);
-    if (picked == null) return;
-
-    if (kIsWeb) {
-      dlImageBytes = await picked.readAsBytes();
-      dlImage = MemoryImage(dlImageBytes!);
-    } else {
-      dlImageFile = io.File(picked.path);
-      dlImage = FileImage(dlImageFile!);
-    }
-
-    setState(() {});
-  }
-
-  // SAVE TENANT
-  void _saveTenant(AppSession session) async {
-    if (nameController.text.isEmpty || emailController.text.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text("Name and Email are required")),
+  Widget _card({required Widget child}) => Material(
+        color: AppColors.surface,
+        clipBehavior: Clip.antiAlias,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+          side: const BorderSide(color: AppColors.border),
+        ),
+        child: Padding(padding: const EdgeInsets.all(16), child: child),
       );
-      return;
-    }
-
-    final tenantService = context.read<TenantService>();
-    final lease = session.currentLeaseCache[widget.leaseId];
-
-    // ------------------------------------------------------------
-    // UPDATE EXISTING TENANT
-    // ------------------------------------------------------------
-    if (!isCreate) {
-      final existing = session.tenantCache[widget.tenantId];
-      if (existing == null) return;
-
-      final updatedTenant = existing.copyWith(
-        name: nameController.text,
-        email: emailController.text,
-        phone: phoneController.text,
-        bankName: bankController.text,
-        accountNumber: accountController.text,
-        zelleId: zelleController.text,
-        dlImageUrl: dlImageUrl,
-      );
-
-      // Update tenant in DB
-      await tenantService.updateTenant(updatedTenant);
-
-      // Update cache
-      session.tenantCache[updatedTenant.tenantId] = updatedTenant;
-
-      // 🔥 Update tenant role in lease
-      if (lease != null) {
-        final updatedRoles = Map<String, String>.from(lease.tenantRoles);
-        updatedRoles[updatedTenant.tenantId] = tenantRole;
-
-        final updatedLease = lease.copyWith(
-          tenantRoles: updatedRoles,
-          updatedAt: DateTime.now().millisecondsSinceEpoch,
-        );
-
-        await session.leaseRepo.updateLease(updatedLease);
-        session.currentLeaseCache[lease.leaseId] = updatedLease;
-      }
-
-      Navigator.pop(context, "tenant_updated");
-      return;
-    }
-
-    // ------------------------------------------------------------
-    // CREATE NEW TENANT
-    // ------------------------------------------------------------
-    final newTenant = TenantModel(
-      tenantId: UniqueKey().toString(),
-      orgId: session.activeOrgId!,
-      name: nameController.text,
-      email: emailController.text,
-      phone: phoneController.text,
-      createdAt: DateTime.now().millisecondsSinceEpoch,
-      bankName: bankController.text,
-      accountNumber: accountController.text,
-      zelleId: zelleController.text,
-      dlImageUrl: dlImageUrl,
-    );
-
-    // Save tenant to DB
-    final tenantId = await tenantService.createTenant(newTenant);
-
-    // Update cache
-    session.tenantCache[newTenant.tenantId] = newTenant;
-
-    // 🔥 Attach tenant to lease + role
-    if (lease != null) {
-      final updatedTenantIds = [...lease.tenantIds, tenantId];
-
-      final updatedRoles = Map<String, String>.from(lease.tenantRoles);
-      updatedRoles[tenantId] = tenantRole;
-
-      final updatedLease = lease.copyWith(
-        tenantIds: updatedTenantIds,
-        tenantRoles: updatedRoles,
-        updatedAt: DateTime.now().millisecondsSinceEpoch,
-      );
-
-      await session.leaseRepo.updateLease(updatedLease);
-      session.currentLeaseCache[lease.leaseId] = updatedLease;
-    }
-    session.updateTenantInCache(newTenant);
-    Navigator.pop(context, "tenant_added");
-  }
-
-
-  // SOFT DELETE TENANT
-  Future<void> _softDeleteTenantFromLease(TenantModel tenant) async {
-    final session = context.read<AppSession>();
-
-    final lease = session.currentLeaseCache[widget.leaseId];
-    if (lease == null) return;
-
-    final updatedTenantIds =
-    lease.tenantIds.where((id) => id != tenant.tenantId).toList();
-
-    await session.leaseRepo.updateLeaseField(
-      orgId: session.activeOrgId!,
-      leaseId: lease.leaseId,
-      field: "tenantIds",
-      value: updatedTenantIds,
-    );
-
-    session.currentLeaseCache[lease.leaseId] =
-        lease.copyWith(tenantIds: updatedTenantIds);
-
-    Navigator.pop(context, "tenant_removed");
-  }
 }

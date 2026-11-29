@@ -98,6 +98,7 @@ class UserRepository {
   Future<ReUser?> getByEmail(String email) async {
     final snapshot = await db.child("users").get();
     if (!snapshot.exists) return null;
+    final wanted = email.trim().toLowerCase();
 
     for (var child in snapshot.children) {
       final value = child.value;
@@ -108,7 +109,7 @@ class UserRepository {
       final map = Map<String, dynamic>.from(value);
 
       // Your ReUser uses "email", not "emailAddress"
-      if (map['email'] == email) {
+      if ((map['email'] ?? '').toString().trim().toLowerCase() == wanted) {
         return ReUser.fromMap(map);
       }
     }
