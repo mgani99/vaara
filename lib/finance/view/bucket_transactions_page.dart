@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:my_app/theme/menu_row.dart';
 import 'package:intl/intl.dart';
 import 'package:my_app/finance/controller/transaction_category_controller.dart';
 import 'package:my_app/finance/domain/bank_transaction.dart';
@@ -30,6 +31,11 @@ class BucketTransactionsPage extends StatefulWidget {
   final BucketFilter initialFilter;
   final TransactionCategoryController categories;
 
+  /// Optional: show only transactions whose category passes [categoryTest]
+  /// (used by the overview rows such as Owner draw), under [title].
+  final bool Function(String category)? categoryTest;
+  final String? title;
+
   /// Reloads the month after a categorization changed (the dashboard
   /// updates itself too) and returns the fresh summary.
   final Future<FinancialDashboardSummary?> Function() reload;
@@ -42,6 +48,8 @@ class BucketTransactionsPage extends StatefulWidget {
     required this.categories,
     required this.reload,
     this.initialFilter = BucketFilter.uncategorized,
+    this.categoryTest,
+    this.title,
   });
 
   @override
@@ -50,7 +58,16 @@ class BucketTransactionsPage extends StatefulWidget {
 
 class _BucketTransactionsPageState extends State<BucketTransactionsPage> {
   late BucketFilter _filter = widget.initialFilter;
-  late List<ClassifiedBankTransaction> _items = widget.transactions;
+  late List<ClassifiedBankTransaction> _items = _scoped(widget.transactions);
+
+  List<ClassifiedBankTransaction> _scoped(List<ClassifiedBankTransaction> all) {
+    final test = widget.categoryTest;
+    if (test == null) return all;
+    return [
+      for (final t in all)
+        if (t.categorizedAs != null && test(t.categorizedAs!.category)) t
+    ];
+  }
 
   /// Bank transactions categorized in this session. They leave the
   /// Uncategorized list at once, before the month has been reloaded.
@@ -69,6 +86,15 @@ class _BucketTransactionsPageState extends State<BucketTransactionsPage> {
   /// Decisions on suggestions made on this screen: each one teaches the
   /// categorizer.
   int _learned = 0;
+
+  final _searchCtl = TextEditingController();
+  String _query = '';
+
+  @override
+  void dispose() {
+    _searchCtl.dispose();
+    super.dispose();
+  }
 
   bool _isReview(ClassifiedBankTransaction t) =>
       t.isReview &&
@@ -130,7 +156,7 @@ class _BucketTransactionsPageState extends State<BucketTransactionsPage> {
     if (!mounted) return;
     if (summary != null) {
       setState(() {
-        _items = summary.transactionsFor(widget.bucket);
+        _items = _scoped(summary.transactionsFor(widget.bucket));
         _justCategorized.clear();
         _dismissed.clear();
       });
@@ -477,7 +503,15 @@ class _BucketTransactionsPageState extends State<BucketTransactionsPage> {
   @override
   Widget build(BuildContext context) {
     final all = _sorted;
-    final shown = _applyFilter(all);
+    final q = _query.trim().toLowerCase();
+    final shown = _applyFilter(all).where((t) {
+      if (q.isEmpty) return true;
+      final tx = t.tx;
+      final hay = '${tx.merchantName} ${tx.name} ${tx.amount.abs().toStringAsFixed(2)} '
+          '${t.categorizedAs?.category ?? ''} ${t.categorizedAs?.subcategory ?? ''}'
+          .toLowerCase();
+      return hay.contains(q);
+    }).toList();
     final categorizedCount = all.where(_isDone).length;
     final reviewCount = all.where(_isReview).length;
     final uncategorizedCount = all.length - categorizedCount - reviewCount;
@@ -493,7 +527,7 @@ class _BucketTransactionsPageState extends State<BucketTransactionsPage> {
     return Scaffold(
       backgroundColor: const Color(0xfff5f7fa),
       appBar: AppBar(
-        title: Text(widget.bucket.label),
+        title: Text(widget.title ?? widget.bucket.label),
         actions: [
           IconButton(
             tooltip: 'Manage categories',
@@ -539,21 +573,41 @@ class _BucketTransactionsPageState extends State<BucketTransactionsPage> {
                   ],
                 ),
                 const SizedBox(height: 8),
+                TextField(
+                  controller: _searchCtl,
+                  onChanged: (v) => setState(() => _query = v),
+                  decoration: InputDecoration(
+                    hintText: 'Search payee, amount or category',
+                    prefixIcon: const Icon(Icons.search),
+                    suffixIcon: _query.isEmpty
+                        ? null
+                        : IconButton(
+                            icon: const Icon(Icons.close),
+                            onPressed: () {
+                              _searchCtl.clear();
+                              setState(() => _query = '');
+                            },
+                          ),
+                    isDense: true,
+                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+                  ),
+                ),
+                const SizedBox(height: 8),
                 SingleChildScrollView(
                   scrollDirection: Axis.horizontal,
                   child: Row(
                     children: [
                       if (reviewCount > 0)
                         _filterChip(
-                          'To review ($reviewCount)',
+                          'Suggested ($reviewCount)',
                           BucketFilter.review,
                         ),
                       _filterChip(
-                        'Uncategorized ($uncategorizedCount)',
+                        'To categorize ($uncategorizedCount)',
                         BucketFilter.uncategorized,
                       ),
                       _filterChip(
-                        'Categorized ($categorizedCount)',
+                        'Done ($categorizedCount)',
                         BucketFilter.categorized,
                       ),
                       _filterChip('All (${all.length})', BucketFilter.all),
@@ -690,24 +744,38 @@ class _BucketTransactionsPageState extends State<BucketTransactionsPage> {
     final linked = item.categorizedAs;
     final shownAmount = item.amountIn(widget.bucket);
     final partOfBank = item.isSplit && shownAmount != tx.amount.abs();
+    final where = linked == null ? null : _allocationLabel(linked);
+
+    // One status line, whatever the state: done, suggested, or waiting.
+    final Widget status = linked != null
+        ? _pill(
+            Icons.check_circle_outline,
+            [_categoryLabel(linked), if (where != null) where].join(' · '),
+            Colors.green.shade700)
+        : (_isReview(item)
+            ? _pill(
+                Icons.auto_awesome,
+                'Suggested: ${item.suggestion!.label} · '
+                '${(item.suggestion!.confidence * 100).round()}%',
+                AppColors.primaryDark)
+            : _pill(Icons.label_outline, 'Needs a category', Colors.orange.shade800));
 
     return Card(
       elevation: 0,
       margin: EdgeInsets.zero,
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: BorderRadius.circular(10),
         side: BorderSide(color: Colors.grey.shade300),
       ),
       child: ListTile(
         onTap: () => _categorize(item),
-        contentPadding:
-            const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        contentPadding: const EdgeInsets.fromLTRB(14, 8, 14, 8),
         leading: CircleAvatar(
-          backgroundColor:
-              moneyIn ? Colors.green.shade100 : Colors.red.shade100,
+          backgroundColor: moneyIn ? Colors.green.shade50 : Colors.red.shade50,
           child: Icon(
             moneyIn ? Icons.arrow_downward : Icons.arrow_upward,
             color: moneyIn ? Colors.green : Colors.red,
+            size: 20,
           ),
         ),
         title: Text(
@@ -719,26 +787,17 @@ class _BucketTransactionsPageState extends State<BucketTransactionsPage> {
         subtitle: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const SizedBox(height: 4),
-            Text([
-              _dateFmt.format(tx.date),
-              if (tx.pending) 'Pending',
-              if (tx is BankTransaction && tx.accountLabel.isNotEmpty)
-                tx.accountLabel,
-            ].join(' · ')),
+            const SizedBox(height: 2),
+            Text(
+              [
+                _dateFmt.format(tx.date),
+                if (tx.pending) 'Pending at bank',
+                if (tx is BankTransaction && tx.accountLabel.isNotEmpty) tx.accountLabel,
+              ].join(' · '),
+              style: TextStyle(fontSize: 12.5, color: Colors.grey.shade700),
+            ),
             const SizedBox(height: 6),
-            linked != null
-                ? _pill(Icons.check_circle_outline, _categoryLabel(linked),
-                    Colors.green.shade700)
-                : (_isReview(item)
-                    ? _pill(
-                        Icons.auto_awesome,
-                        'Suggested: ${item.suggestion!.label} · '
-                        '${(item.suggestion!.confidence * 100).round()}%',
-                        AppColors.primaryDark,
-                      )
-                    : _pill(Icons.warning_amber_rounded, 'Uncategorized',
-                        Colors.orange.shade800)),
+            status,
             if (linked?.reviewReason != null)
               Padding(
                 padding: const EdgeInsets.only(top: 6),
@@ -746,36 +805,19 @@ class _BucketTransactionsPageState extends State<BucketTransactionsPage> {
                   crossAxisAlignment: WrapCrossAlignment.center,
                   spacing: 8,
                   children: [
-                    _pill(Icons.fact_check_outlined,
-                        'Review: ${linked!.reviewReason}', Colors.orange.shade800),
+                    _pill(Icons.fact_check_outlined, 'Check: ${linked!.reviewReason}',
+                        Colors.orange.shade800),
                     TextButton(
                       onPressed: _busy.contains(tx.transactionId)
                           ? null
                           : () => _confirmReview(item),
-                      style: TextButton.styleFrom(
-                          visualDensity: VisualDensity.compact),
+                      style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
                       child: const Text('Looks right'),
                     ),
                   ],
                 ),
               ),
-            if (tx.pending)
-              Padding(
-                padding: const EdgeInsets.only(top: 4),
-                child: Text(
-                  'Still pending at the bank. Categorize it now; it carries over when the bank posts it.',
-                  style: TextStyle(fontSize: 12, color: Colors.orange.shade800),
-                ),
-              ),
             if (linked == null && _isReview(item)) ..._reviewActions(item),
-            if (linked != null && _allocationLabel(linked) != null)
-              Padding(
-                padding: const EdgeInsets.only(top: 4),
-                child: Text(
-                  _allocationLabel(linked)!,
-                  style: TextStyle(fontSize: 12, color: Colors.grey.shade700),
-                ),
-              ),
           ],
         ),
         trailing: Column(
@@ -801,89 +843,69 @@ class _BucketTransactionsPageState extends State<BucketTransactionsPage> {
     );
   }
 
-  /// Why it was suggested, plus Approve / Change / Dismiss.
+  /// One short line about why it was suggested, then Approve / more.
   List<Widget> _reviewActions(ClassifiedBankTransaction item) {
     final s = item.suggestion!;
     final busy = _busy.contains(item.tx.transactionId);
     final quick = _canQuickApprove(item);
-    final paymentText = describeSuggestedPayment(s, context.read<AppSession>());
-    final splitText = describeSuggestedSplit(s);
+    final detail = describeSuggestedPayment(s, context.read<AppSession>()) ??
+        describeSuggestedSplit(s) ??
+        (s.reasons.isNotEmpty ? s.reasons.first : null);
+    final warning = s.splitWarning ?? s.payment?.warning;
     final approveLabel = !quick
-        ? 'Review & approve'
+        ? 'Review'
         : (s.isSplit
             ? 'Approve split'
             : (s.payment == null
                 ? 'Approve'
-                : (s.payment!.isLink
-                    ? 'Approve & link'
-                    : 'Approve & create payment')));
+                : (s.payment!.isLink ? 'Approve & link' : 'Approve & add payment')));
 
     return [
-      if (s.reasons.isNotEmpty)
+      if (detail != null)
         Padding(
           padding: const EdgeInsets.only(top: 4),
-          child: Text(
-            s.reasons.first,
-            style: TextStyle(fontSize: 12, color: Colors.grey.shade700),
-          ),
+          child: Text(detail,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 12, color: Colors.grey.shade700)),
         ),
-      if (splitText != null)
+      if (warning != null)
         Padding(
           padding: const EdgeInsets.only(top: 4),
-          child: Text(
-            splitText,
-            style: TextStyle(
-              fontSize: 12,
-              fontWeight: FontWeight.w600,
-              color: AppColors.primaryDark,
-            ),
-          ),
-        ),
-      if (s.splitWarning != null)
-        Padding(
-          padding: const EdgeInsets.only(top: 4),
-          child: Text(
-            s.splitWarning!,
-            style: TextStyle(fontSize: 12, color: Colors.orange.shade800),
-          ),
-        ),
-      if (paymentText != null)
-        Padding(
-          padding: const EdgeInsets.only(top: 4),
-          child: Text(
-            paymentText,
-            style: TextStyle(
-              fontSize: 12,
-              fontWeight: FontWeight.w600,
-              color: AppColors.primaryDark,
-            ),
-          ),
-        ),
-      if (s.payment?.warning != null)
-        Padding(
-          padding: const EdgeInsets.only(top: 4),
-          child: Text(
-            s.payment!.warning!,
-            style: TextStyle(fontSize: 12, color: Colors.orange.shade800),
-          ),
+          child: Text(warning,
+              style: TextStyle(fontSize: 12, color: Colors.orange.shade800)),
         ),
       Padding(
-        padding: const EdgeInsets.only(top: 4),
-        child: Wrap(
-          spacing: 8,
+        padding: const EdgeInsets.only(top: 6),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
           children: [
             FilledButton.tonal(
+              style: FilledButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(horizontal: 14)),
               onPressed: busy ? null : () => _approve(item),
-              child: Text(approveLabel),
+              child: busy
+                  ? const SizedBox(
+                      width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                  : Text(approveLabel),
             ),
-            if (quick)
-              TextButton(
-                onPressed: busy ? null : () => _categorize(item),
-                child: const Text('Change'),
-              ),
-            TextButton(
-              onPressed: busy ? null : () => _dismiss(item),
-              child: const Text('Dismiss'),
+            PopupMenuButton<String>(
+              enabled: !busy,
+              tooltip: 'More',
+              icon: const Icon(Icons.more_horiz),
+              onSelected: (v) {
+                if (v == 'change') _categorize(item);
+                if (v == 'dismiss') _dismiss(item);
+              },
+              itemBuilder: (_) => const [
+                PopupMenuItem(
+                    value: 'change',
+                    child: MenuRow(Icons.edit_outlined, 'Choose a different category')),
+                PopupMenuItem(
+                    value: 'dismiss',
+                    child: MenuRow(Icons.thumb_down_alt_outlined, 'Not right, dismiss')),
+              ],
             ),
           ],
         ),

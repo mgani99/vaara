@@ -58,7 +58,7 @@ class NavBarController extends ChangeNotifier {
           NavDestination(
             icon: Icons.build_circle_outlined,
             activeIcon: Icons.build_circle,
-            label: 'Maintenance',
+            label: 'Repair',
             page: IssuesDashboardPage(),
           ),
           NavDestination(
@@ -89,7 +89,7 @@ class NavBarController extends ChangeNotifier {
           NavDestination(
             icon: Icons.build_circle_outlined,
             activeIcon: Icons.build_circle,
-            label: 'Maintenance',
+            label: 'Repair',
             page: TenantIssuesPage(),
           ),
           NavDestination(

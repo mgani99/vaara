@@ -2,6 +2,7 @@ import 'package:my_app/theme/app_colors.dart';
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:my_app/theme/menu_row.dart';
 import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
 
@@ -820,11 +821,11 @@ class _PropertyCard extends StatelessWidget {
                       itemBuilder: (_) => const [
                         PopupMenuItem(
                           value: 'details',
-                          child: Text('View property details'),
+                          child: MenuRow(Icons.info_outline, 'View property details'),
                         ),
                         PopupMenuItem(
                           value: 'archive',
-                          child: Text('Archive property'),
+                          child: MenuRow(Icons.archive_outlined, 'Archive property'),
                         ),
                       ],
                     ),

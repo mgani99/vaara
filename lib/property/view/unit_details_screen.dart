@@ -1,7 +1,8 @@
 import 'package:my_app/documents/service/retention_service.dart';
 import 'package:my_app/documents/view/unit_documents_card.dart';
 import 'package:flutter/material.dart';
-import 'package:my_app/applicant/view/unit_picker.dart' show unitIsOccupied;
+import 'package:my_app/theme/menu_row.dart';
+import 'package:my_app/applicant/view/unit_picker.dart' show unitIsOccupied, unitLabel;
 import 'package:my_app/applicant/view/unit_waitlist_card.dart';
 import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
@@ -18,6 +19,7 @@ import 'package:my_app/property/view/lease_activity_sheet.dart';
 import 'package:my_app/property/view/lease_creation_screen.dart';
 import 'package:my_app/property/view/unit_timeline_section.dart';
 import 'package:my_app/route/route_constants.dart';
+import 'package:my_app/vacancy/view/vacancy_widgets.dart';
 import 'package:my_app/session/app_data.dart';
 import 'package:my_app/theme/app_colors.dart';
 
@@ -265,10 +267,10 @@ class _UnitDetailsScreenState extends State<UnitDetailsScreen> {
               if (v == 'applicants') openUnitApplicants(context, unit);
             },
             itemBuilder: (_) => [
-              const PopupMenuItem(value: 'unit', child: Text('Edit unit details')),
-              const PopupMenuItem(value: 'size', child: Text('Edit size & rooms')),
+              const PopupMenuItem(value: 'unit', child: MenuRow(Icons.edit_outlined, 'Edit unit details')),
+              const PopupMenuItem(value: 'size', child: MenuRow(Icons.straighten, 'Edit size & rooms')),
               if (_isManager && unitIsOccupied(session, unit))
-                const PopupMenuItem(value: 'applicants', child: Text('Applicants & waitlist')),
+                const PopupMenuItem(value: 'applicants', child: MenuRow(Icons.groups_outlined, 'Applicants & waitlist')),
             ],
           ),
         ],
@@ -290,14 +292,18 @@ class _UnitDetailsScreenState extends State<UnitDetailsScreen> {
                     if (_isManager && session.activeOrgId != null)
                       UnitLegalBanner(
                           orgId: session.activeOrgId!, unitId: unit.unitId),
+                    if (_isManager && !unitIsOccupied(session, unit)) ...[
+                      VacancyStatusCard(
+                          unitId: unit.unitId,
+                          unitLabel: unitLabel(session, unit.unitId)),
+                      const SizedBox(height: 8),
+                      // Applicants & waitlist, right under the vacancy status.
+                      UnitWaitlistCard(unit: unit),
+                      const SizedBox(height: 12),
+                    ],
                     _stats(unit),
                     const SizedBox(height: 12),
                     _leaseSection(unit, tenants),
-                    // Vacant: one slim line. Occupied: it lives in the menu (top right).
-                    if (_isManager && !unitIsOccupied(session, unit)) ...[
-                      const SizedBox(height: 12),
-                      UnitWaitlistCard(unit: unit),
-                    ],
                     if (_lease != null) ...[
                       const SizedBox(height: 12),
                       _tenantsCard(tenants),
@@ -714,19 +720,17 @@ class _UnitDetailsScreenState extends State<UnitDetailsScreen> {
                   itemBuilder: (_) => [
                     if (lease.status == 'ending')
                       const PopupMenuItem(
-                          value: 'cancel_end', child: Text('Cancel lease ending')),
+                          value: 'cancel_end', child: MenuRow(Icons.undo, 'Cancel lease ending')),
                     const PopupMenuItem(
-                        value: 'activity', child: Text('Lease activity & undo')),
-                    const PopupMenuItem(value: 'new', child: Text('Renew or start a new lease')),
+                        value: 'activity', child: MenuRow(Icons.history, 'Lease activity & undo')),
+                    const PopupMenuItem(value: 'new', child: MenuRow(Icons.autorenew, 'Renew or start a new lease')),
                     PopupMenuItem(
                       value: 'end',
-                      child: Text('End lease',
-                          style: TextStyle(color: AppColors.danger)),
+                      child: MenuRow(Icons.event_busy, 'End lease', danger: true),
                     ),
                     PopupMenuItem(
                       value: 'eviction',
-                      child: Text('Start eviction',
-                          style: TextStyle(color: AppColors.danger)),
+                      child: MenuRow(Icons.gavel, 'Start eviction', danger: true),
                     ),
                   ],
                 ),

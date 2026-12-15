@@ -5,6 +5,8 @@ import 'package:my_app/applicant/view/applicants_page.dart';
 import 'package:my_app/documents/view/documents_page.dart';
 import 'package:my_app/profile/view/storage_capacity_page.dart';
 import 'package:my_app/team/team_access_page.dart';
+import 'package:my_app/contacts/view/contacts_page.dart';
+import 'package:my_app/profile/view/manage_organizations_page.dart';
 import 'package:my_app/esign/view/saved_signature_sheet.dart';
 import 'package:my_app/security/biometric_service.dart';
 import 'package:flutter/material.dart';
@@ -282,7 +284,19 @@ class ProfileSettingsPage extends StatelessWidget {
       icon: Icons.apartment,
       items: [
         const SettingsItem(label: "Switch organization"),
-        const SettingsItem(label: "Manage organizations"),
+        SettingsItem(
+          label: "Manage organizations",
+          onTap: () => Navigator.push(context,
+              MaterialPageRoute(builder: (_) => const ManageOrganizationsPage())),
+        ),
+        if (canSeeStorage)
+          SettingsItem(
+            label: "Contacts",
+            onTap: () => Navigator.push(
+              context,
+              MaterialPageRoute(builder: (_) => const ContactsPage()),
+            ),
+          ),
         if (canSeeStorage)
           SettingsItem(
             label: "Storage and capacity",

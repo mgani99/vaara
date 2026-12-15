@@ -189,11 +189,16 @@ class FinancialRepository {
     double excludedIn = 0;
     double excludedOut = 0;
 
+    final categoryTotals = <String, double>{};
+
     void addCategorized(
       FinanceBucket bucket,
       double amount, {
       bool? moneyIn,
+      String category = '',
     }) {
+      final ck = FinancialDashboardSummary.categoryKey(bucket, category);
+      categoryTotals[ck] = (categoryTotals[ck] ?? 0) + amount;
       switch (bucket) {
         case FinanceBucket.income:
           incomeCategorized += amount;
@@ -224,6 +229,7 @@ class FinancialRepository {
             bucketFromKey(part.bucket) ?? FinanceBucket.expense,
             part.amount,
             moneyIn: FinanceClassifier.isMoneyIn(item.tx),
+            category: part.category,
           );
         }
       } else {
@@ -234,6 +240,7 @@ class FinancialRepository {
           item.bucket,
           relinked ? item.tx.amount.abs() : record.amount,
           moneyIn: FinanceClassifier.isMoneyIn(item.tx),
+          category: record.category,
         );
       }
     }
@@ -275,7 +282,8 @@ class FinancialRepository {
         debugPrint('[Financials] unmatched record ${r.id} '
             '(source ${r.sourceTransactionId}, ${r.category}, \$${r.amount})');
       } else {
-        addCategorized(bucketFromKey(r.bucket) ?? FinanceBucket.expense, r.amount);
+        addCategorized(bucketFromKey(r.bucket) ?? FinanceBucket.expense, r.amount,
+            category: r.category);
       }
     }
 
@@ -324,6 +332,7 @@ class FinancialRepository {
       excludedCategorized: excludedCategorized,
       excludedIn: excludedIn,
       excludedOut: excludedOut,
+      categoryTotals: categoryTotals,
       uncategorizedTransactions: [
         for (final item in classified)
           if (!item.isCategorized) item.tx,

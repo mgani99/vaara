@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:my_app/theme/menu_row.dart';
 import 'package:my_app/finance/controller/transaction_category_controller.dart';
 import 'package:my_app/finance/domain/finance_classification.dart';
 import 'package:my_app/finance/domain/transaction_category.dart';
@@ -234,8 +235,8 @@ class _TransactionCategoryManagerPageState
             if (v == 'archive') _archive(category);
           },
           itemBuilder: (_) => const [
-            PopupMenuItem(value: 'edit', child: Text('Edit')),
-            PopupMenuItem(value: 'archive', child: Text('Archive')),
+            PopupMenuItem(value: 'edit', child: MenuRow(Icons.edit_outlined, 'Edit')),
+            PopupMenuItem(value: 'archive', child: MenuRow(Icons.archive_outlined, 'Archive')),
           ],
         ),
       ),

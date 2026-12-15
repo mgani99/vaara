@@ -24,6 +24,10 @@ class FinancialDashboardSummary {
 
   final List<PlaidTransaction> uncategorizedTransactions;
 
+  /// Categorized money by bucket and category, e.g. 'income|Rent'. Built next
+  /// to the totals above, so the parts always add up to them.
+  final Map<String, double> categoryTotals;
+
   /// Every bank transaction of the month, classified into a bucket and
   /// linked to its categorized transaction when there is one.
   final List<ClassifiedBankTransaction> bankTransactions;
@@ -47,9 +51,22 @@ class FinancialDashboardSummary {
     this.excludedCategorized = 0,
     this.excludedIn = 0,
     this.excludedOut = 0,
+    this.categoryTotals = const {},
     this.bankTransactions = const [],
     this.unmatchedRecords = const [],
   });
+
+  static String categoryKey(FinanceBucket bucket, String category) =>
+      '${bucket.key}|${category.trim()}';
+
+  /// Category name -> categorized amount, for one bucket.
+  Map<String, double> categoriesIn(FinanceBucket bucket) {
+    final prefix = '${bucket.key}|';
+    return {
+      for (final e in categoryTotals.entries)
+        if (e.key.startsWith(prefix)) e.key.substring(prefix.length): e.value,
+    };
+  }
 
   double get unmatchedAmount =>
       unmatchedRecords.fold<double>(0, (sum, t) => sum + t.amount);
@@ -124,6 +141,7 @@ class FinancialDashboardSummary {
     double? excludedCategorized,
     double? excludedIn,
     double? excludedOut,
+    Map<String, double>? categoryTotals,
     List<ClassifiedBankTransaction>? bankTransactions,
     List<ReappTransaction>? unmatchedRecords,
   }) {
@@ -145,6 +163,7 @@ class FinancialDashboardSummary {
       excludedCategorized: excludedCategorized ?? this.excludedCategorized,
       excludedIn: excludedIn ?? this.excludedIn,
       excludedOut: excludedOut ?? this.excludedOut,
+      categoryTotals: categoryTotals ?? this.categoryTotals,
       bankTransactions: bankTransactions ?? this.bankTransactions,
       unmatchedRecords: unmatchedRecords ?? this.unmatchedRecords,
     );

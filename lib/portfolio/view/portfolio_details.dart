@@ -38,7 +38,6 @@ class _PortfolioDetailsScreenState extends State<PortfolioDetailsScreen> {
 
   // Section toggles
   bool infoOpen = true;
-  bool accessOpen = false;
   bool ownershipOpen = false;
 
   // Ownership is edited as a draft so typing survives rebuilds and nothing
@@ -206,11 +205,6 @@ class _PortfolioDetailsScreenState extends State<PortfolioDetailsScreen> {
     );
   }
 
-  Future<List<Map<String, dynamic>>> _loadInvitations(AppSession session) async {
-    final repo = context.read<InvitationRepository>();
-    return repo.loadInvitationsForOrg(session.activeOrgId!);
-  }
-
   Future<bool> _save() async {
     final session = context.read<AppSession>();
     final repo = context.read<PortfolioRepository>();
@@ -323,28 +317,28 @@ class _PortfolioDetailsScreenState extends State<PortfolioDetailsScreen> {
             setState(() => infoOpen = !infoOpen);
           }, _portfolioInfo()),
 
-          _section(
-            "Access",
-            Icons.group_add,   // ⭐ Add icon
-            accessOpen,
-                () => setState(() => accessOpen = !accessOpen),
-            _accessTable(session),
-          ),
-
-
-
-
           const SizedBox(height: 20),
 // ------------------------------------------------------------
 // OWNERSHIP SECTION (LANDLORD ONLY)
 // ------------------------------------------------------------
-          _section(
-            "Ownership %",
-            Icons.percent,
-            ownershipOpen,
-                () => setState(() => ownershipOpen = !ownershipOpen),
-            _ownershipSection(session),
-          ),
+          // Ownership is read from the active organization's members, so it
+          // can only be edited while this portfolio is the active one.
+          if (session.activeOrgId == widget.portfolioId)
+            _section(
+              "Ownership %",
+              Icons.percent,
+              ownershipOpen,
+                  () => setState(() => ownershipOpen = !ownershipOpen),
+              _ownershipSection(session),
+            )
+          else
+            const Padding(
+              padding: EdgeInsets.fromLTRB(16, 4, 16, 8),
+              child: Text(
+                'Switch to this portfolio on the home screen to see and edit its ownership.',
+                style: TextStyle(color: Colors.black54),
+              ),
+            ),
 
 
 
@@ -731,257 +725,6 @@ class _PortfolioDetailsScreenState extends State<PortfolioDetailsScreen> {
     );
   }
 
-  // ============================================================
-  // ACCESS TABLE
-  // ============================================================
-  Widget _accessTable(AppSession session) {
-    final orgUsers = session.orgUsersCache.values.toList();
-
-    final filtered = orgUsers.where((u) {
-      final roles = u.roles.keys.toList();
-      return !roles.contains(UserRole.tenant.name);
-    }).toList();
-
-    return FutureBuilder(
-      future: _loadInvitations(session),
-      builder: (context, snapshot) {
-        final invites = snapshot.data ?? [];
-
-        return Container(
-          padding: const EdgeInsets.all(8),
-          decoration: BoxDecoration(
-            border: Border.all(color: Colors.grey.shade300),
-            borderRadius: BorderRadius.circular(8),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              // ------------------------------------------------------------
-              // HEADER + INVITE BUTTON
-              // ------------------------------------------------------------
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  const Text(
-                    "User Access",
-                    style: TextStyle(fontWeight: FontWeight.bold),
-                  ),
-                  Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      TextButton(
-                        onPressed: () => Navigator.push(
-                          context,
-                          MaterialPageRoute(builder: (_) => const TeamAccessPage()),
-                        ),
-                        child: const Text('Manage team'),
-                      ),
-                      IconButton(
-                        icon: const Icon(Icons.person_add, color: AppColors.primary),
-                        onPressed: () => _showInviteDialog(session),
-                      ),
-                    ],
-                  ),
-                ],
-              ),
-
-              const Divider(),
-
-              // ------------------------------------------------------------
-              // EXISTING USERS
-              // ------------------------------------------------------------
-              ...filtered.map((u) {
-                final userProfile = session.userCache[u.userId];
-                final fullName = userProfile?.fullName ?? "Unknown User";
-                final accessLevel = u.roles.keys.join(", ");
-
-                return Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 6),
-                  child: Row(
-                    children: [
-                      Expanded(child: Text(fullName)),
-                      Expanded(child: Text(accessLevel)),
-                    ],
-                  ),
-                );
-              }),
-
-              const SizedBox(height: 16),
-              const Text(
-                "Invitations",
-                style: TextStyle(fontWeight: FontWeight.bold),
-              ),
-              const Divider(),
-
-              // ------------------------------------------------------------
-              // INVITATION STATUS LIST
-              // ------------------------------------------------------------
-              if (invites.isEmpty)
-                const Text("No invitations sent.")
-              else
-                ...invites.map((inv) {
-                  final invitedName = inv["metadata"]?["invitedName"] ?? "Unknown";
-                  final role = inv["role"];
-                  final createdMs = inv["createdAt"];
-                  final created = (createdMs is int)
-                      ? DateTime.fromMillisecondsSinceEpoch(createdMs)
-                      : null;
-                  final accepted = inv["accepted"] == true;
-
-                  return Container(
-                    padding: const EdgeInsets.all(10),
-                    margin: const EdgeInsets.only(bottom: 8),
-                    decoration: BoxDecoration(
-                      color: Colors.grey.shade100,
-                      borderRadius: BorderRadius.circular(6),
-                      border: Border.all(color: Colors.grey.shade300),
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        // ------------------------------------------------------------
-                        // HEADER ROW WITH DELETE ICON
-                        // ------------------------------------------------------------
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            Text(
-                              invitedName,
-                              style: const TextStyle(
-                                fontWeight: FontWeight.bold,
-                                fontSize: 14,
-                              ),
-                            ),
-
-                            // HARD DELETE ICON
-                            IconButton(
-                              icon: const Icon(Icons.delete_forever, color: Colors.red),
-                              onPressed: () async {
-                                final repo = context.read<InvitationRepository>();
-                                await repo.db
-                                    .child("invitations/${inv["inviteId"]}")
-                                    .remove();
-
-                                setState(() {}); // refresh UI
-                              },
-                            ),
-                          ],
-                        ),
-
-                        const SizedBox(height: 4),
-                        Text("Role: $role"),
-                        Text("Invitation Sent: ${created ?? "Unknown"}"),
-                        Text("Status: ${accepted ? "Accepted" : "Pending"}"),
-                      ],
-                    ),
-                  );
-                }),
-
-            ],
-          ),
-        );
-      },
-    );
-  }
-
-
-
-  void _showInviteDialog(AppSession session) {
-    final nameCtrl = TextEditingController();
-    final emailCtrl = TextEditingController();
-    String selectedRole = "landlord"; // default
-
-    showDialog(
-      context: context,
-      builder: (_) {
-        return AlertDialog(
-          title: const Text("Invite User"),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(
-                controller: nameCtrl,
-                decoration: const InputDecoration(
-                  labelText: "Full Name",
-                ),
-              ),
-              const SizedBox(height: 10),
-              TextField(
-                controller: emailCtrl,
-                decoration: const InputDecoration(
-                  labelText: "Email",
-                ),
-              ),
-              const SizedBox(height: 10),
-
-              // ROLE DROPDOWN
-              DropdownButtonFormField<String>(
-                value: selectedRole,
-                items: const [
-                  DropdownMenuItem(
-                    value: "landlord",
-                    child: Text("Landlord"),
-                  ),
-                  DropdownMenuItem(
-                    value: "property_manager",
-                    child: Text("Property Manager"),
-                  ),
-                  DropdownMenuItem(
-                    value: "contractor",
-                    child: Text("Contractor"),
-                  ),
-                ],
-                onChanged: (v) => selectedRole = v!,
-                decoration: const InputDecoration(labelText: "Role"),
-              ),
-            ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text("Cancel"),
-            ),
-            ElevatedButton(
-              onPressed: () async {
-                await _createInvitation(
-                  session,
-                  nameCtrl.text.trim(),
-                  emailCtrl.text.trim(),
-                  selectedRole,
-                );
-                Navigator.pop(context);
-              },
-              child: const Text("Send Invite"),
-            ),
-          ],
-        );
-      },
-    );
-  }
-  Future<void> _createInvitation(
-      AppSession session,
-      String name,
-      String email,
-      String role,
-      ) async {
-    final repo = context.read<InvitationRepository>();
-
-    await repo.createInvitation(
-      orgId: session.activeOrgId!,
-      email: email,
-      role: role,
-      inviter: session.user!.fullName,
-      inviterEmail: session.user!.email,
-      metadata: {
-        "invitedName": name,
-        "portfolioId": widget.portfolioId,
-      },
-    );
-
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text("Invitation sent")),
-    );
-  }
   // ============================================================
   // DELETE BUTTON
   // ============================================================

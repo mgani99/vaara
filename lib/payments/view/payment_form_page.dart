@@ -7,6 +7,10 @@ import '../../finance/service/transaction_categorization_service.dart';
 import '../../property/domain/property_model.dart';
 import '../../session/app_data.dart';
 import '../service/payment_service.dart';
+import '../domain/rent_credit.dart';
+import '../service/ledger_sync.dart';
+import '../../finance/service/rent_credit_finance.dart';
+import '../../finance/service/repair_ledger.dart';
 
 class PaymentFormPage extends StatefulWidget {
   final PaymentModel? payment;
@@ -36,6 +40,12 @@ class _PaymentFormPageState extends State<PaymentFormPage> {
 
   late PaymentService _service;
 
+  // One-time rent credit ("adjust"): not cash, reduces the balance.
+  String _creditReason = kWorkReason;
+  String? _jobId;
+  bool _postFinance = false;
+  List<RepairJob> _jobs = [];
+
   final List<String> _paymentTypes = [
     "Rent",
     "Security Deposit",
@@ -50,6 +60,7 @@ class _PaymentFormPageState extends State<PaymentFormPage> {
   final List<String> _transactionTypes = [
     "debit",
     "credit",
+    "adjust",
   ];
 
   @override
@@ -64,10 +75,33 @@ class _PaymentFormPageState extends State<PaymentFormPage> {
 
     _paymentType = p?.paymentType ?? "Rent";
     _transactionType = p?.transactionType ?? "debit";
+    if (p != null && isRentCredit(p)) {
+      _transactionType = "adjust";
+      _creditReason = p.creditReason ?? kWorkReason;
+      _jobId = (p.issueId ?? '').isEmpty ? null : p.issueId;
+      _postFinance = p.postedToFinance;
+      _paymentType = "Rent";
+    }
+    _loadJobs();
 
     _selectedDate = p != null
         ? _fromEpoch(p.effectiveDateEpoch)
         : _dateOnly(DateTime.now());
+  }
+
+  bool get _hasJob =>
+      _creditReason == kWorkReason && (_jobId ?? '').isNotEmpty;
+
+  Future<void> _loadJobs() async {
+    final session = context.read<AppSession>();
+    final orgId = session.activeOrgId;
+    final unitId = widget.payment?.unitId ?? widget.unitId;
+    if (orgId == null || unitId == null) return;
+    try {
+      final me = session.user?.userId.toString() ?? '';
+      final jobs = await RepairLedger(orgId, me).jobsForUnit(unitId);
+      if (mounted) setState(() => _jobs = jobs);
+    } catch (_) {}
   }
 
   // Dates are stored as UTC midnight of the calendar day, so every screen
@@ -116,6 +150,12 @@ class _PaymentFormPageState extends State<PaymentFormPage> {
     }
 
     final isEditing = widget.payment != null;
+    final isCredit = _transactionType == "adjust";
+    final saveTxType = isCredit ? "credit" : _transactionType;
+    final savePayType = isCredit ? kRentCreditType : _paymentType;
+    final reason = isCredit ? _creditReason : null;
+    final job = isCredit && _creditReason == kWorkReason ? _jobId : null;
+    final post = isCredit && (_postFinance || job != null);
 
     // -----------------------------
     // CREATE OR UPDATE PAYMENT MODEL
@@ -123,8 +163,11 @@ class _PaymentFormPageState extends State<PaymentFormPage> {
     final payment = isEditing
         ? widget.payment!.copyWith(
       amount: amount,
-      paymentType: _paymentType,
-      transactionType: _transactionType,
+      paymentType: savePayType,
+      transactionType: saveTxType,
+      creditReason: reason,
+      issueId: job,
+      postedToFinance: post,
       effectiveDateEpoch: _selectedEpoch,
       note: _noteCtrl.text.trim(),
       recordedAtEpoch: DateTime.now().millisecondsSinceEpoch,
@@ -135,8 +178,11 @@ class _PaymentFormPageState extends State<PaymentFormPage> {
       propertyId: session.unitCache[widget.unitId]!.propertyId,
       unitId: widget.unitId!,
       tenantId: widget.tenantId!,
-      transactionType: _transactionType,
-      paymentType: _paymentType,
+      transactionType: saveTxType,
+      paymentType: savePayType,
+      creditReason: reason,
+      issueId: job,
+      postedToFinance: post,
       amount: amount,
       effectiveDateEpoch: _selectedEpoch,
       note: _noteCtrl.text.trim(),
@@ -161,7 +207,25 @@ class _PaymentFormPageState extends State<PaymentFormPage> {
     // -----------------------------
     session.updatePaymentInCache(payment);
 
-    Navigator.pop(context);
+    // Optional Finance entries (no cash): rent income + repair expense.
+    try {
+      final fin = RentCreditFinance(
+          orgId, session.user?.userId.toString() ?? '');
+      if (isEditing) await fin.remove(widget.payment!);
+      if (post) await fin.post(payment);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Credit saved, but Finance not updated: $e')));
+      }
+    }
+
+    // Backdated change: ask the ledger service to rebuild that unit's balances.
+    await LedgerSync.afterPaymentChange(session,
+        unitId: payment.unitId ?? '',
+        epochs: [payment.effectiveDateEpoch, if (isEditing) widget.payment!.effectiveDateEpoch]);
+
+    if (mounted) Navigator.pop(context);
   }
 
   Future<void> _deletePayment() async {
@@ -249,6 +313,8 @@ class _PaymentFormPageState extends State<PaymentFormPage> {
 
     session.paymentCache.remove(payment.paymentId!);
     session.noifyListeners();
+    await LedgerSync.afterPaymentChange(session,
+        unitId: payment.unitId ?? '', epochs: [payment.effectiveDateEpoch]);
     if (mounted) Navigator.pop(context);
   }
 
@@ -278,6 +344,7 @@ class _PaymentFormPageState extends State<PaymentFormPage> {
               ),
               const SizedBox(height: 12),
 
+              if (_transactionType != "adjust")
               DropdownButtonFormField<String>(
                 value: _paymentType,
                 decoration: const InputDecoration(
@@ -289,7 +356,7 @@ class _PaymentFormPageState extends State<PaymentFormPage> {
                     .toList(),
                 onChanged: (v) => setState(() => _paymentType = v!),
               ),
-              const SizedBox(height: 12),
+              if (_transactionType != "adjust") const SizedBox(height: 12),
 
               DropdownButtonFormField<String>(
                 value: _transactionType,
@@ -300,11 +367,68 @@ class _PaymentFormPageState extends State<PaymentFormPage> {
                 items: _transactionTypes
                     .map((e) => DropdownMenuItem(
                         value: e,
-                        child: Text(e == "credit" ? "Tenant Pays" : "Add Charge")))
+                        child: Text(e == "credit"
+                            ? "Tenant Pays"
+                            : e == "adjust"
+                                ? "Apply Credit (not cash)"
+                                : "Add Charge")))
                     .toList(),
                 onChanged: (v) => setState(() => _transactionType = v!),
               ),
               const SizedBox(height: 12),
+
+              if (_transactionType == "adjust") ...[
+                DropdownButtonFormField<String>(
+                  value: _creditReason,
+                  decoration: const InputDecoration(
+                    labelText: "Reason for credit",
+                    border: OutlineInputBorder(),
+                  ),
+                  items: kCreditReasons
+                      .map((e) => DropdownMenuItem(value: e, child: Text(e)))
+                      .toList(),
+                  onChanged: (v) => setState(() => _creditReason = v!),
+                ),
+                const SizedBox(height: 12),
+                if (_creditReason == kWorkReason && _jobs.isEmpty) ...[
+                  const Padding(
+                    padding: EdgeInsets.only(bottom: 12),
+                    child: Text("No repair jobs on this unit to link."),
+                  ),
+                ],
+                if (_creditReason == kWorkReason && _jobs.isNotEmpty) ...[
+                  DropdownButtonFormField<String?>(
+                    value: _jobs.any((j) => j.id == _jobId) ? _jobId : null,
+                    isExpanded: true,
+                    decoration: const InputDecoration(
+                      labelText: "Paid by this credit: repair job (optional)",
+                      border: OutlineInputBorder(),
+                    ),
+                    items: [
+                      const DropdownMenuItem<String?>(
+                          value: null, child: Text("None")),
+                      ..._jobs.map((j) => DropdownMenuItem<String?>(
+                          value: j.id,
+                          child: Text(j.title.isEmpty ? 'Job' : j.title,
+                              overflow: TextOverflow.ellipsis))),
+                    ],
+                    onChanged: (v) => setState(() => _jobId = v),
+                  ),
+                  const SizedBox(height: 12),
+                ],
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(_hasJob
+                      ? "Recorded in Finance (needed for the job)"
+                      : "Also record in Finance"),
+                  subtitle: Text(_hasJob
+                      ? "Marks the job paid by rent credit and adds rent income plus a repair expense. No cash moves."
+                      : "Adds rent income and a repair expense. No cash moves."),
+                  value: _postFinance || _hasJob,
+                  onChanged: _hasJob ? null : (v) => setState(() => _postFinance = v),
+                ),
+                const SizedBox(height: 12),
+              ],
 
               TextFormField(
                 controller: _noteCtrl,

@@ -88,7 +88,7 @@ class RentJournalService {
       final map = child.value as Map<String, dynamic>;
       final lease = LeaseDetailsModel.fromMap(child.key!, map);
 
-      if (lease.status == "active" && !lease.isDeleted) {
+      if ((lease.status == "active" || lease.status == "ending") && !lease.isDeleted) {
         leases.add(lease);
       }
     }

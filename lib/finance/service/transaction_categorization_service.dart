@@ -1,3 +1,5 @@
+import 'rent_credit_finance.dart';
+import 'package:my_app/payments/service/ledger_sync.dart';
 import 'package:my_app/finance/domain/finance_classification.dart';
 import 'package:my_app/finance/model/transaction_repository.dart';
 import 'package:my_app/payments/service/payment_service.dart';
@@ -19,7 +21,13 @@ class AllocationRequest {
   /// are used) instead of creating a new payment.
   final String? linkPaymentId;
 
+  /// Rent, Security Deposit, Late Fee ... for a payment created here. null =
+  /// the type that goes with the category. This is what lets one bank deposit
+  /// pay rent AND a security deposit for the same tenant.
+  final String? paymentType;
+
   const AllocationRequest({
+    this.paymentType,
     required this.amount,
     this.propertyId,
     this.unitId,
@@ -90,7 +98,7 @@ class TransactionCategorizationService {
   /// The payment types the Payment form offers. An income category with any
   /// other name (e.g. one you added yourself) is stored as "Other" so the
   /// payment can still be edited in the Payment form.
-  static const _paymentTypes = [
+  static const paymentTypes = [
     'Rent',
     'Security Deposit',
     'Late Fee',
@@ -101,11 +109,15 @@ class TransactionCategorizationService {
 
   static String paymentTypeFor(String category) {
     final key = category.trim().toLowerCase();
-    for (final type in _paymentTypes) {
+    for (final type in paymentTypes) {
       if (type.toLowerCase() == key) return type;
     }
     return 'Other';
   }
+
+  /// The payment type for one row: what the user chose, else the category's.
+  static String _typeFor(CategorizationRequest req, AllocationRequest r) =>
+      r.paymentType ?? paymentTypeFor(req.category);
 
   String get _orgId {
     final id = session.activeOrgId;
@@ -117,6 +129,33 @@ class TransactionCategorizationService {
   // Categorize (new) or re-categorize (existing)
   // ------------------------------------------------------------
   Future<void> categorize(
+    ClassifiedBankTransaction item,
+    CategorizationRequest req,
+  ) async {
+    final units = <String?>{
+      for (final a in item.categorizedAs?.allocations ?? const <PaymentAllocation>[])
+        a.unitId,
+      for (final r in req.allocations)
+        r.unitId ?? session.paymentCache[r.linkPaymentId]?.unitId,
+    };
+    try {
+      await _categorizeCore(item, req);
+    } finally {
+      await _refreshLedger(units, item.tx.date);
+    }
+  }
+
+  /// A payment dated in an earlier month was added, changed or removed: ask
+  /// the ledger service to rebuild those units' balances now (the nightly job
+  /// would catch it by morning). Never throws.
+  Future<void> _refreshLedger(Iterable<String?> unitIds, DateTime day) async {
+    final epoch = DateTime.utc(day.year, day.month, day.day, 12).millisecondsSinceEpoch;
+    for (final u in unitIds.whereType<String>().toSet()) {
+      await LedgerSync.afterPaymentChange(session, unitId: u, epochs: [epoch]);
+    }
+  }
+
+  Future<void> _categorizeCore(
     ClassifiedBankTransaction item,
     CategorizationRequest req,
   ) async {
@@ -212,6 +251,10 @@ class TransactionCategorizationService {
       if (rows.any((r) => _cents(r.amount) <= 0)) {
         throw StateError('Every unit needs an amount greater than zero.');
       }
+      if (rows.any((r) =>
+          r.paymentType != null && !paymentTypes.contains(r.paymentType))) {
+        throw StateError('Unknown payment type.');
+      }
       if (allocated != deposit) {
         final diff = (deposit - allocated) / 100;
         throw StateError(
@@ -282,13 +325,19 @@ class TransactionCategorizationService {
               throw StateError('Every row needs a property, unit and tenant.');
             }
 
-            // Reuse one of our earlier payments for the same unit.
+            // Reuse one of our earlier payments for the same unit AND the
+            // same type (rent and a deposit for one tenant are two payments).
+            final wantType = _typeFor(req, r);
             String? reuseId;
             for (final e in reusable.entries) {
               if (e.value.unitId == r.unitId &&
                   e.value.propertyId == r.propertyId) {
-                reuseId = e.key;
-                break;
+                final old = await payments.paymentRepo
+                    .getPaymentById(orgId, e.key);
+                if (old != null && old.paymentType == wantType) {
+                  reuseId = e.key;
+                  break;
+                }
               }
             }
             if (reuseId != null) reusable.remove(reuseId);
@@ -382,7 +431,15 @@ class TransactionCategorizationService {
   Future<void> removeCategorization(ClassifiedBankTransaction item) async {
     final linked = item.categorizedAs;
     if (linked == null) return;
+    try {
+      await _removeCategorizationCore(item, linked);
+    } finally {
+      await _refreshLedger([for (final a in linked.allocations) a.unitId], item.tx.date);
+    }
+  }
 
+  Future<void> _removeCategorizationCore(
+      ClassifiedBankTransaction item, ReappTransaction linked) async {
     final created = [
       for (final a in linked.allocations)
         if (!a.isLinked) a.paymentId,
@@ -400,6 +457,15 @@ class TransactionCategorizationService {
   /// Deletes a saved categorization that no longer matches a bank
   /// transaction. Payments created from it are removed too (linked ones stay).
   Future<void> removeRecord(ReappTransaction record) async {
+    try {
+      await _removeRecordCore(record);
+    } finally {
+      await _refreshLedger(
+          [for (final a in record.allocations) a.unitId], record.transactionDate);
+    }
+  }
+
+  Future<void> _removeRecordCore(ReappTransaction record) async {
     final created = [
       for (final a in record.allocations)
         if (!a.isLinked) a.paymentId,
@@ -416,7 +482,7 @@ class TransactionCategorizationService {
   // ------------------------------------------------------------
   /// Saves a cash entry as a manual record. Cash rent with a unit also
   /// creates a received-money payment, so the rent tracker shows it paid.
-  Future<void> saveCash({
+  Future<String?> saveCash({
     required bool isIncome,
     required double amount,
     required DateTime date,
@@ -471,6 +537,7 @@ class TransactionCategorizationService {
       );
       createdId = await payments.addPayment(payment);
       session.updatePaymentInCache(payment.copyWith(paymentId: createdId));
+      await _refreshLedger([unitId], day);
       allocations = [
         PaymentAllocation(
           paymentId: createdId,
@@ -484,7 +551,7 @@ class TransactionCategorizationService {
     }
 
     try {
-      await transactions.createTransaction(
+      return await transactions.createTransaction(
         orgId: orgId,
         amount: amount,
         transactionDate: day,
@@ -536,6 +603,16 @@ class TransactionCategorizationService {
   /// A deposit split over several payments is refused: undo the
   /// categorization in Finance instead.
   Future<void> deletePaymentEverywhere(PaymentModel p) async {
+    try {
+      await _deletePaymentCore(p);
+    } finally {
+      await _refreshLedger(
+          [p.unitId],
+          DateTime.fromMillisecondsSinceEpoch(p.effectiveDateEpoch, isUtc: true));
+    }
+  }
+
+  Future<void> _deletePaymentCore(PaymentModel p) async {
     final info = await linkInfoForPayment(p);
     if (info.partOfSplit) {
       throw StateError('This payment is one part of a split bank deposit. '
@@ -547,6 +624,15 @@ class TransactionCategorizationService {
         orgId: _orgId,
         transactionId: record.id,
       );
+    }
+    // Always clear the credit's Finance pair (ids are per payment, so this is
+    // harmless when there is none), even if the payment was edited away from
+    // a credit earlier.
+    final rc = RentCreditFinance(_orgId, '');
+    if (p.paymentType == 'Rent Credit') {
+      await rc.remove(p);
+    } else {
+      await rc.removeEntries(p.paymentId);
     }
     await _removePayment(p);
   }
@@ -669,6 +755,7 @@ class TransactionCategorizationService {
         var bestDays = maxDays + 1;
         for (final p in all) {
           if (p.transactionType != 'credit' || !live(p)) continue;
+          if (p.paymentType == 'Rent Credit') continue;
           if (used.contains(p.paymentId)) continue;
           if (p.unitId != a.unitId) continue;
           if ((p.amount - a.amount).abs() > 0.005) continue;
@@ -771,8 +858,11 @@ class TransactionCategorizationService {
     final orgId = _orgId;
     final tx = item.tx;
 
-    final type = paymentTypeFor(req.category);
-    final label = tx.merchantName.isNotEmpty ? tx.merchantName : tx.name;
+    final type = _typeFor(req, alloc);
+    // The bank's own description (e.g. "Zelle payment from J DOE 1234"), so
+    // the payment carries what the bank printed. The merchant name is only a
+    // fallback. Keep the "Bank deposit" prefix: other code recognises it.
+    final label = tx.name.trim().isNotEmpty ? tx.name.trim() : tx.merchantName;
     final note = 'Bank deposit: $label'
         '${type != req.category ? ' (${req.category})' : ''}';
 

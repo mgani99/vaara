@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:my_app/theme/menu_row.dart';
 import 'package:my_app/property/model/tenant_repository.dart';
 import '../domain/property_model.dart';
 import 'inline_editable_component.dart';
@@ -288,10 +289,10 @@ class _LeasePageState extends State<LeasePage> {
                           }
                         },
                         itemBuilder: (context) => [
-                          const PopupMenuItem(value: "Edit", child: Text("Edit")),
-                          const PopupMenuItem(value: "New Lease", child: Text("New Lease")),
-                          const PopupMenuItem(value: "Extend Lease", child: Text("Extend Lease")),
-                          const PopupMenuItem(value: "End Lease", child: Text("End Lease")),
+                          const PopupMenuItem(value: "Edit", child: MenuRow(Icons.edit_outlined, "Edit")),
+                          const PopupMenuItem(value: "New Lease", child: MenuRow(Icons.add_circle_outline, "New Lease")),
+                          const PopupMenuItem(value: "Extend Lease", child: MenuRow(Icons.update, "Extend Lease")),
+                          const PopupMenuItem(value: "End Lease", child: MenuRow(Icons.event_busy, "End Lease", danger: true)),
                         ],
                         child: const Icon(Icons.more_vert, size: 18),
                       ),

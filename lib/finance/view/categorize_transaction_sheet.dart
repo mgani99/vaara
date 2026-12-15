@@ -1,3 +1,4 @@
+import 'package:firebase_database/firebase_database.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
@@ -8,7 +9,10 @@ import 'package:my_app/finance/domain/finance_classification.dart';
 import 'package:my_app/finance/domain/transaction_suggestion.dart';
 import 'package:my_app/finance/model/suggestion_repository.dart';
 import 'package:my_app/finance/model/transaction_repository.dart';
+import 'package:my_app/finance/service/repair_ledger.dart';
 import 'package:my_app/finance/service/transaction_categorization_service.dart';
+import 'package:my_app/finance/view/invoice_match_sheet.dart';
+import 'package:my_app/finance/view/repair_link_dialog.dart';
 import 'package:my_app/finance/view/suggestion_text.dart';
 import 'package:my_app/finance/view/transaction_category_manager_page.dart';
 import 'package:my_app/payments/service/payment_service.dart';
@@ -26,7 +30,9 @@ Future<bool?> showCategorizeTransactionSheet(
     context: context,
     isScrollControlled: true,
     useSafeArea: true,
-    showDragHandle: true,
+    // Swiping down or tapping outside must never save anything. With unsaved
+    // choices the sheet asks before closing (see PopScope in build).
+    enableDrag: false,
     builder: (_) => CategorizeTransactionSheet(
       item: item,
       categories: categories,
@@ -74,6 +80,10 @@ class _AllocRow {
   String? unitId;
   String? tenantId;
 
+  /// What this slice pays: Rent, Security Deposit, ... null = follows the
+  /// category. Lets one deposit cover rent and a security deposit.
+  String? type;
+
   final TextEditingController amount;
 
   _AllocRow({this.link = false, String text = ''})
@@ -110,6 +120,9 @@ class _CategorizeTransactionSheetState
   // Expense / debt: optional allocation
   String? _propertyId;
   String? _unitId;
+
+  // Maintenance: the invoice / payment this expense was matched to
+  InvoiceMatch? _invoice;
 
   // Income: the deposit split over one or more payments
   final List<_AllocRow> _rows = [];
@@ -292,6 +305,7 @@ class _CategorizeTransactionSheetState
     final s = _suggestion;
     if (linked == null && s != null && _isIncome) _applySuggestedAllocation(s);
     if (linked == null && s != null && s.isSplit) _applySuggestedSplit(s);
+    if (linked == null) _autoSelectLocation(session);
 
     if (linked != null && linked.splits.length > 1) {
       _splitMode = true;
@@ -311,7 +325,11 @@ class _CategorizeTransactionSheetState
 
     if (_isIncome) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _loadPayments();
+        if (!mounted) return;
+        _loadPayments();
+        for (final r in _rows) {
+          if (r.tenantId == null && !r.link) _ensureTenants(r);
+        }
       });
     }
   }
@@ -343,7 +361,7 @@ class _CategorizeTransactionSheetState
           link: a.isLinked,
           text: a.amount.toStringAsFixed(2),
         )
-          ..paymentId = a.isLinked ? a.paymentId : null
+          ..paymentId = a.paymentId
           ..propertyId = a.propertyId
           ..unitId = a.unitId
           ..tenantId = a.tenantId;
@@ -358,9 +376,25 @@ class _CategorizeTransactionSheetState
     if (_paymentsLoaded) _attachPayments();
   }
 
+  String get _defaultType =>
+      TransactionCategorizationService.paymentTypeFor(_category ?? '');
+
+  /// The type a row will be saved with.
+  String _typeOf(_AllocRow r) => r.type ?? _defaultType;
+
   void _attachPayments() {
     for (final r in _rows) {
-      if (!r.link || r.paymentId == null) continue;
+      if (r.paymentId == null) continue;
+      if (!r.link) {
+        // A payment we created earlier: bring back its type (rent / deposit).
+        for (final p in _allPayments) {
+          if (p.paymentId == r.paymentId) {
+            if (p.paymentType != _defaultType) r.type = p.paymentType;
+            break;
+          }
+        }
+        continue;
+      }
       final found = _allPayments
           .where((p) => p.paymentId == r.paymentId)
           .cast<PaymentModel?>()
@@ -454,8 +488,7 @@ class _CategorizeTransactionSheetState
   List<_PaymentCandidate> _candidates(_AllocRow row, bool showAllTypes) {
     final tx = widget.item.tx;
     final target = _targetFor(row);
-    final type =
-        TransactionCategorizationService.paymentTypeFor(_category ?? '');
+    final type = _typeOf(row);
     final usedElsewhere = {
       for (final r in _rows)
         if (!identical(r, row) && r.link && r.paymentId != null) r.paymentId!,
@@ -463,7 +496,8 @@ class _CategorizeTransactionSheetState
     final result = <_PaymentCandidate>[];
 
     for (final p in _allPayments) {
-      if (p.transactionType != 'credit' || p.status != 'active' || p.isDeleted) {
+      if (p.transactionType != 'credit' || p.status != 'active' || p.isDeleted ||
+          p.paymentType == 'Rent Credit') {
         continue;
       }
       if (usedElsewhere.contains(p.paymentId)) continue;
@@ -510,8 +544,7 @@ class _CategorizeTransactionSheetState
       showDragHandle: true,
       builder: (_) => _PaymentPicker(
         candidates: (all) => _candidates(row, all),
-        typeLabel:
-            TransactionCategorizationService.paymentTypeFor(_category ?? ''),
+        typeLabel: _typeOf(row),
         windowDays: _windowDays,
         collapsedCount: _collapsedCount,
         bankDate: tx.date,
@@ -579,6 +612,13 @@ class _CategorizeTransactionSheetState
         add(s.tenantCache[id]);
       }
     }
+    // The unit no longer points at a lease (it was ended or replaced) but the
+    // tenant may still be paying: use the tenants found on its lease history.
+    if (result.isEmpty && unitId != null) {
+      for (final t in _fallbackTenants[unitId] ?? const <TenantModel>[]) {
+        add(t);
+      }
+    }
     if (current != null) add(s.tenantCache[current]);
     for (final id in extra) {
       if (id != null) add(s.tenantCache[id]);
@@ -603,6 +643,88 @@ class _CategorizeTransactionSheetState
       if (lease.tenantRoles[t.tenantId] == 'Lease Holder') return t.tenantId;
     }
     return tenants.first.tenantId;
+  }
+
+  final Map<String, List<TenantModel>> _fallbackTenants = {};
+  final Set<String> _fallbackAsked = {};
+
+  /// A unit with no current lease (or whose lease has no tenants) would block
+  /// the payment. Look through its lease history for the lease that has not
+  /// ended yet (else the latest one) and offer its tenants.
+  Future<void> _ensureTenants(_AllocRow row) async {
+    final unitId = row.unitId;
+    if (unitId == null || _fallbackAsked.contains(unitId)) return;
+    final s = context.read<AppSession>();
+    if (_tenants(s, unitId).isNotEmpty) return;
+    _fallbackAsked.add(unitId);
+    try {
+      final org = s.activeOrgId;
+      final unit = s.unitCache[unitId];
+      if (org == null || unit == null) return;
+      final ids = <String>{
+        ...unit.leaseHistory.reversed,
+        for (final l in s.currentLeaseCache.values)
+          if (l.unitId == unitId) l.leaseId,
+      };
+      final leases = <LeaseDetailsModel>[];
+      for (final id in ids) {
+        if (id.isEmpty) continue;
+        final snap = await FirebaseDatabase.instance.ref('orgs/$org/LeaseDetails/$id').get();
+        if (snap.value is! Map) continue;
+        final l = LeaseDetailsModel.fromMap(id, Map<String, dynamic>.from(snap.value as Map));
+        if (l.isDeleted || l.status == 'archived' || l.status == 'deleted' || l.tenantIds.isEmpty) continue;
+        leases.add(l);
+      }
+      if (leases.isEmpty) return;
+      final now = DateTime.now().millisecondsSinceEpoch;
+      leases.sort((a, b) {
+        final ao = a.endDateEpoch <= 0 || a.endDateEpoch >= now ? 1 : 0;
+        final bo = b.endDateEpoch <= 0 || b.endDateEpoch >= now ? 1 : 0;
+        if (ao != bo) return bo.compareTo(ao); // not ended yet first
+        return b.endDateEpoch.compareTo(a.endDateEpoch);
+      });
+      final lease = leases.first;
+      final got = await s.tenantRepo
+          .getTenantsByIds(org, lease.tenantIds.map((e) => e.toString()).toList());
+      if (!mounted) return;
+      setState(() {
+        _fallbackTenants[unitId] = got.where((t) => !t.isDeleted).toList();
+        if (row.unitId == unitId && row.tenantId == null && got.isNotEmpty) {
+          final holder = got.where((t) => lease.tenantRoles[t.tenantId] == 'Lease Holder');
+          row.tenantId = (holder.isNotEmpty ? holder.first : got.first).tenantId;
+        }
+      });
+    } catch (_) {}
+  }
+
+  /// With only one property (and one unit in it) there is nothing to choose:
+  /// pick it. Never overrides a choice that is already made.
+  void _autoSelectLocation(AppSession session) {
+    final props = _properties(session);
+    if (props.length != 1) return;
+    final pid = props.first.propertyId;
+    final units = _units(session, pid);
+    final uid = units.length == 1 ? units.first.unitId : null;
+    if (!_isIncome && _propertyId == null) {
+      _propertyId = pid;
+      _unitId ??= uid;
+    }
+    for (final r in _rows) {
+      if (r.link || r.propertyId != null) continue;
+      r.propertyId = pid;
+      if (uid != null) {
+        r.unitId = uid;
+        r.tenantId = _defaultTenantId(session, units.first);
+      }
+    }
+  }
+
+  void _autoSelectPart(AppSession session, _SplitPart part) {
+    final props = _properties(session);
+    if (props.length != 1 || part.propertyId != null) return;
+    part.propertyId = props.first.propertyId;
+    final units = _units(session, props.first.propertyId);
+    if (units.length == 1) part.unitId = units.first.unitId;
   }
 
   void _onPropertyChanged(String? id) {
@@ -633,6 +755,7 @@ class _CategorizeTransactionSheetState
         }
       }
     });
+    if (row.unitId != null && row.tenantId == null) _ensureTenants(row);
   }
 
   void _onRowUnitChanged(_AllocRow row, String? id) {
@@ -642,6 +765,7 @@ class _CategorizeTransactionSheetState
       row.unitId = id;
       row.tenantId = _defaultTenantId(session, unit);
     });
+    if (row.tenantId == null) _ensureTenants(row);
   }
 
   void _setMode(_AllocRow row, bool link) {
@@ -658,12 +782,19 @@ class _CategorizeTransactionSheetState
 
   void _addRow() {
     final left = _depositCents - _rows.fold<int>(0, (s, r) => s + r.cents);
+    // A second slice is usually the same tenant (rent + deposit): start from
+    // the previous row's property / unit / tenant.
+    final prev = _rows.isNotEmpty && !_rows.last.link ? _rows.last : null;
     setState(() {
       _rows.add(
         _AllocRow(
           link: false,
           text: left > 0 ? (left / 100).toStringAsFixed(2) : '',
-        ),
+        )
+          ..propertyId = prev?.propertyId
+          ..unitId = prev?.unitId
+          ..tenantId = prev?.tenantId
+          ..type = prev == null ? null : (_typeOf(prev) == 'Rent' ? 'Security Deposit' : null),
       );
     });
   }
@@ -709,6 +840,7 @@ class _CategorizeTransactionSheetState
           ..unitId = _unitId,
       )
       ..add(_SplitPart(bucket: bucket));
+    _autoSelectPart(context.read<AppSession>(), _parts.last);
     _splitMode = true;
   }
 
@@ -729,14 +861,12 @@ class _CategorizeTransactionSheetState
 
   void _addPart() {
     final left = _depositCents - _partsCents;
-    setState(() {
-      _parts.add(
-        _SplitPart(
-          bucket: _parts.isEmpty ? FinanceBucket.expense : _parts.last.bucket,
-          text: left > 0 ? (left / 100).toStringAsFixed(2) : '',
-        ),
-      );
-    });
+    final part = _SplitPart(
+      bucket: _parts.isEmpty ? FinanceBucket.expense : _parts.last.bucket,
+      text: left > 0 ? (left / 100).toStringAsFixed(2) : '',
+    );
+    _autoSelectPart(context.read<AppSession>(), part);
+    setState(() => _parts.add(part));
   }
 
   void _removePart(_SplitPart part) {
@@ -811,6 +941,12 @@ class _CategorizeTransactionSheetState
   bool get _allocationValid {
     if (!_isIncome) return true;
     if (_rows.isEmpty) return false;
+    // Wait for the payments to load, so a saved rent / deposit split keeps
+    // its types instead of being saved as the category's type.
+    if (_paymentsLoading &&
+        (_linked?.allocations.any((a) => !a.isLinked) ?? false)) {
+      return false;
+    }
     if (_rows.any((r) => _rowProblem(r) != null)) return false;
     final ids = [
       for (final r in _rows)
@@ -823,15 +959,24 @@ class _CategorizeTransactionSheetState
   String _rowSignature() {
     final l = [
       for (final r in _rows)
-        '${r.link ? 'L:${r.paymentId}' : 'C'}|${r.unitId}|${r.tenantId}|${r.cents}',
+        '${r.link ? 'L:${r.paymentId}' : 'C'}|${r.unitId}|${r.tenantId}|${r.cents}|${_typeOf(r)}',
     ]..sort();
     return l.join(';');
+  }
+
+  /// The type of the payment behind a saved allocation (the category's type
+  /// when the payments are not loaded yet, so nothing looks changed).
+  String _savedTypeOf(PaymentAllocation a) {
+    for (final p in _allPayments) {
+      if (p.paymentId == a.paymentId) return p.paymentType;
+    }
+    return _defaultType;
   }
 
   String _linkedSignature(ReappTransaction t) {
     final l = [
       for (final a in t.allocations)
-        '${a.isLinked ? 'L:${a.paymentId}' : 'C'}|${a.unitId}|${a.tenantId}|${(a.amount * 100).round()}',
+        '${a.isLinked ? 'L:${a.paymentId}' : 'C'}|${a.unitId}|${a.tenantId}|${(a.amount * 100).round()}|${_savedTypeOf(a)}',
     ]..sort();
     return l.join(';');
   }
@@ -944,12 +1089,54 @@ class _CategorizeTransactionSheetState
                       unitId: r.unitId,
                       tenantId: r.tenantId,
                       linkPaymentId: r.link ? r.paymentId : null,
+                      paymentType: r.link ? null : r.type,
                     ),
                 ]
               : const [],
         ),
       );
       await _recordDecision(split: split, category: category);
+      final inv = _invoice;
+      final repairOnly = split
+          ? _parts.every((p) => isRepairCategory(p.category ?? ''))
+          : isRepairCategory(category);
+      if (inv != null && !_isIncome && repairOnly && mounted) {
+        final s = context.read<AppSession>();
+        final orgId = s.activeOrgId;
+        if (orgId != null) {
+          final rec = await TransactionRepository().getByPlaidTransactionId(
+              orgId: orgId, plaidTransactionId: widget.item.tx.transactionId);
+          if (rec != null) {
+            final ledger = RepairLedger(orgId, s.user?.userId.toString() ?? '');
+            final by = s.user?.fullName.trim() ?? '';
+            final amounts = {for (final p in inv.parts) p.issueId: p.amount};
+            if (inv.parts.length == 1) {
+              if (!inv.alreadyPaid) {
+                await ledger.settleInvoicePublic(inv.invoiceId, amounts, byName: by);
+              }
+              await ledger.link(rec, inv.parts.first.issueId, byName: by);
+            } else {
+              await ledger.linkInvoice(rec, inv.invoiceId, amounts,
+                  invoicePaid: inv.alreadyPaid, byName: by);
+            }
+          }
+        }
+      } else if (!split && !_isIncome && isRepairCategory(category) && mounted) {
+        final s = context.read<AppSession>();
+        final orgId = s.activeOrgId;
+        if (orgId != null) {
+          final rec = await TransactionRepository().getByPlaidTransactionId(
+              orgId: orgId, plaidTransactionId: widget.item.tx.transactionId);
+          if (rec != null && mounted) {
+            await showRepairLinkDialog(context,
+                session: s,
+                tx: rec,
+                vendor: widget.item.tx.merchantName.isNotEmpty
+                    ? widget.item.tx.merchantName
+                    : widget.item.tx.name);
+          }
+        }
+      }
       if (mounted) Navigator.pop(context, true);
     } catch (e) {
       if (!mounted) return;
@@ -1040,7 +1227,30 @@ class _CategorizeTransactionSheetState
     final moneyIn = FinanceClassifier.isMoneyIn(tx);
     final linked = _linked;
 
-    return SafeArea(
+    return PopScope(
+      canPop: _saving || !_changed,
+      onPopInvokedWithResult: (didPop, _) async {
+        if (didPop) return;
+        final discard = await showDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: const Text('Discard your changes?'),
+            content: const Text('Nothing has been saved yet. Tap “Save” to keep your choices.'),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('Keep editing'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('Discard'),
+              ),
+            ],
+          ),
+        );
+        if (discard == true && mounted) Navigator.pop(context, false);
+      },
+      child: SafeArea(
       child: SingleChildScrollView(
         padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
         child: ListenableBuilder(
@@ -1053,10 +1263,22 @@ class _CategorizeTransactionSheetState
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 // ---- Transaction summary ----
-                Text(
-                  tx.merchantName.isNotEmpty ? tx.merchantName : tx.name,
-                  style: theme.textTheme.titleLarge
-                      ?.copyWith(fontWeight: FontWeight.w700),
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: Row(children: [
+                    Expanded(
+                      child: Text(
+                        tx.merchantName.isNotEmpty ? tx.merchantName : tx.name,
+                        style: theme.textTheme.titleLarge
+                            ?.copyWith(fontWeight: FontWeight.w700),
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: 'Close',
+                      icon: const Icon(Icons.close),
+                      onPressed: () => Navigator.maybePop(context),
+                    ),
+                  ]),
                 ),
                 const SizedBox(height: 4),
                 Text(
@@ -1118,7 +1340,6 @@ class _CategorizeTransactionSheetState
                             Icons.auto_awesome,
                             'Suggested: ${_suggestion!.label} '
                             '(${(_suggestion!.confidence * 100).round()}%)'
-                            '${_suggestion!.reasons.isEmpty ? '' : ' — ${_suggestion!.reasons.first}'}'
                             '${describeSuggestedPayment(_suggestion!, context.read<AppSession>()) == null ? '' : '. ${describeSuggestedPayment(_suggestion!, context.read<AppSession>())}'}'
                             '. Change it if it is wrong.',
                             AppColors.primaryDark,
@@ -1128,26 +1349,6 @@ class _CategorizeTransactionSheetState
                             'Not categorized yet — pick a category',
                             Colors.orange.shade800,
                           )),
-                if (_suggestion != null) ...[
-                  const SizedBox(height: 6),
-                  Row(
-                    children: [
-                      Icon(Icons.auto_awesome,
-                          size: 14, color: AppColors.primaryDark),
-                      const SizedBox(width: 6),
-                      Expanded(
-                        child: Text(
-                          'The categorizer is learning: confirming this or '
-                          'choosing another category teaches it for next time.',
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: AppColors.primaryDark,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ],
                 const SizedBox(height: 16),
 
                 if (!_splitMode) ...[
@@ -1223,6 +1424,7 @@ class _CategorizeTransactionSheetState
                                     if (!_same(_category, n)) {
                                       _category = n;
                                       _subcategory = null;
+                                      if (!isRepairCategory(n)) _invoice = null;
                                     }
                                   }),
                         ),
@@ -1255,6 +1457,10 @@ class _CategorizeTransactionSheetState
                 // ---- Allocation ----
                 if (_category != null) ...[
                   const SizedBox(height: 16),
+                  if (!_isIncome && isRepairCategory(_category!) && linked == null) ...[
+                    _invoiceCard(theme),
+                    const SizedBox(height: 12),
+                  ],
                   _isIncome
                       ? _incomeSection(theme)
                       : _allocationSection(theme),
@@ -1274,6 +1480,10 @@ class _CategorizeTransactionSheetState
                 ],
 
                 if (_splitMode) ...[
+                  if (_invoice != null) ...[
+                    const SizedBox(height: 16),
+                    _invoiceCard(theme),
+                  ],
                   const SizedBox(height: 16),
                   _splitSection(theme),
                 ],
@@ -1329,6 +1539,7 @@ class _CategorizeTransactionSheetState
           },
         ),
       ),
+      ),
     );
   }
 
@@ -1337,6 +1548,82 @@ class _CategorizeTransactionSheetState
         border: const OutlineInputBorder(),
         isDense: true,
       );
+
+  Future<void> _pickInvoice() async {
+    final session = context.read<AppSession>();
+    final m = await showInvoiceMatchSheet(context,
+        session: session, amount: _depositCents / 100);
+    if (m == null || !mounted) return;
+    final groups = m.byUnit(_depositCents);
+    String? nn(String v) => v.isEmpty ? null : v;
+    setState(() {
+      _invoice = m;
+      for (final p in _parts) {
+        p.amount.dispose();
+      }
+      _parts.clear();
+      if (groups.length <= 1) {
+        _splitMode = false;
+        if (groups.isNotEmpty) {
+          _propertyId = nn(groups.first.propertyId);
+          _unitId = nn(groups.first.unitId);
+        }
+      } else {
+        // The invoice covers several units: one part per unit.
+        _splitMode = true;
+        for (final g in groups) {
+          _parts.add(_SplitPart(
+              bucket: _bucket, text: (g.cents / 100).toStringAsFixed(2))
+            ..category = _category
+            ..subcategory = _subcategory
+            ..propertyId = nn(g.propertyId)
+            ..unitId = nn(g.unitId));
+        }
+      }
+    });
+  }
+
+  /// Maintenance: match this payment to an invoice or a payment recorded on one.
+  Widget _invoiceCard(ThemeData theme) {
+    final m = _invoice;
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: theme.colorScheme.outlineVariant),
+      ),
+      child: m == null
+          ? Row(children: [
+              const Icon(Icons.receipt_long_outlined, size: 20),
+              const SizedBox(width: 8),
+              const Expanded(child: Text('Is this an invoice you were billed?')),
+              TextButton(
+                onPressed: _saving ? null : _pickInvoice,
+                child: const Text('Match invoice'),
+              ),
+            ])
+          : Row(children: [
+              const Icon(Icons.check_circle, size: 20, color: AppColors.positive),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  '${m.label} · ${m.parts.length} job${m.parts.length == 1 ? '' : 's'}'
+                  '${m.alreadyPaid ? ' (payment already recorded)' : ' will be marked paid'}',
+                ),
+              ),
+              TextButton(
+                onPressed: _saving ? null : _pickInvoice,
+                child: const Text('Change'),
+              ),
+              IconButton(
+                tooltip: 'Remove',
+                icon: const Icon(Icons.close, size: 18),
+                onPressed: _saving ? null : () => setState(() => _invoice = null),
+              ),
+            ]),
+    );
+  }
 
   /// Expense / debt: optional property and unit labels.
   Widget _allocationSection(ThemeData theme) {
@@ -1678,14 +1965,15 @@ class _CategorizeTransactionSheetState
             TextButton.icon(
               onPressed: _saving ? null : _addRow,
               icon: const Icon(Icons.add, size: 18),
-              label: const Text('Add unit'),
+              label: const Text('Add split'),
             ),
           ],
         ),
         Text(
-          'One deposit can pay for several units or tenants, for example an '
-          'agency paying for more than one tenant. Each row becomes its own '
-          'payment, or links to a payment that already exists.',
+          'One deposit can be split: over several units or tenants, or into '
+          'rent plus a security deposit for the same tenant (add a row for '
+          'each and choose what it pays). Each row becomes its own payment, '
+          'or links to a payment that already exists.',
           style: theme.textTheme.bodySmall
               ?.copyWith(color: theme.colorScheme.onSurfaceVariant),
         ),
@@ -1702,7 +1990,7 @@ class _CategorizeTransactionSheetState
           Icons.receipt_long_outlined,
           _rows.length == 1
               ? 'Saving records a '
-                  '${TransactionCategorizationService.paymentTypeFor(_category ?? '')} '
+                  '${_typeOf(_rows.first)} '
                   'payment in Payments (or links the one you chose) and '
                   'updates the unit’s balance.'
               : 'Saving records or links ${_rows.length} payments, one per '
@@ -1770,10 +2058,39 @@ class _CategorizeTransactionSheetState
               ),
             ),
             const SizedBox(height: 12),
+            DropdownButtonFormField<String>(
+              value: _typeOf(row),
+              isExpanded: true,
+              decoration: _deco('This part pays'),
+              items: [
+                for (final t in TransactionCategorizationService.paymentTypes)
+                  DropdownMenuItem<String>(
+                    value: t,
+                    child: Text(t == 'Security Deposit'
+                        ? 'Security Deposit (held, not rent)'
+                        : t),
+                  ),
+              ],
+              onChanged: _saving
+                  ? null
+                  : (v) => setState(() {
+                        row.type = v;
+                        // The linked payment was chosen for another type.
+                        if (row.link &&
+                            row.payment != null &&
+                            row.payment!.paymentType != v) {
+                          row.paymentId = null;
+                          row.payment = null;
+                        }
+                      }),
+            ),
+            const SizedBox(height: 12),
             if (row.link)
               _linkField(theme, session, row)
-            else
+            else ...[
               _createFields(theme, session, row),
+              _owedPicker(theme, row),
+            ],
             const SizedBox(height: 12),
             Row(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -1814,6 +2131,101 @@ class _CategorizeTransactionSheetState
             if (row.link && row.payment != null) ..._partialNote(theme, row),
           ],
         ),
+      ),
+    );
+  }
+
+  /// What the unit's tenant still owes, per payment type, before this
+  /// deposit: charges minus money and credits already applied. Payments this
+  /// saved deposit created are left out (they are what we are editing), and
+  /// so are the other rows on the sheet for the same unit and type.
+  Map<String, int> _owedCents(_AllocRow row) {
+    final unitId = row.unitId;
+    if (unitId == null || !_paymentsLoaded) return {};
+    final own = {
+      for (final a in _linked?.allocations ?? const <PaymentAllocation>[])
+        if (!a.isLinked) a.paymentId,
+    };
+    final net = <String, int>{};
+    for (final p in _allPayments) {
+      if (p.unitId != unitId || own.contains(p.paymentId)) continue;
+      if (row.tenantId != null && p.tenantId != row.tenantId) continue;
+      if (p.isDeleted) continue;
+      final st = p.status.toLowerCase();
+      if (st == 'void' || st == 'archived' || st == 'deleted') continue;
+      // A rent credit (discount for work) pays down rent.
+      final type = p.paymentType == 'Rent Credit' ? 'Rent' : p.paymentType;
+      final c = (p.amount * 100).round();
+      net[type] = (net[type] ?? 0) + (p.transactionType == 'debit' ? c : -c);
+    }
+    for (final r in _rows) {
+      if (identical(r, row) || r.link || r.unitId != unitId) continue;
+      final t = _typeOf(r);
+      if (net.containsKey(t)) net[t] = net[t]! - r.cents;
+    }
+    net.removeWhere((_, v) => v <= 0);
+    return net;
+  }
+
+  /// "Fill from what's owed": pick Rent, a late fee, the deposit ... and the
+  /// type and amount are filled in, so the split needs no remembering.
+  Widget _owedPicker(ThemeData theme, _AllocRow row) {
+    if (row.unitId == null) return const SizedBox.shrink();
+    if (!_paymentsLoaded) {
+      return const Padding(
+        padding: EdgeInsets.only(top: 12),
+        child: Text('Loading what is owed…'),
+      );
+    }
+    final owed = _owedCents(row);
+    final others = _rows
+        .where((r) => !identical(r, row))
+        .fold<int>(0, (s, r) => s + r.cents);
+    final left = _depositCents - others;
+    final total = owed.values.fold<int>(0, (s, v) => s + v);
+    return Padding(
+      padding: const EdgeInsets.only(top: 12),
+      child: DropdownButtonFormField<String?>(
+        value: null,
+        isExpanded: true,
+        decoration: _deco('Fill from what is owed'),
+        hint: Text(owed.isEmpty
+            ? 'Nothing owed on this unit'
+            : 'Total owed ${_money.format(total / 100)}'),
+        items: [
+          for (final e in owed.entries)
+            DropdownMenuItem<String?>(
+              value: e.key,
+              child: Text(
+                '${e.key} · ${_money.format(e.value / 100)} owed',
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+          if (left > 0)
+            DropdownMenuItem<String?>(
+              value: '__left',
+              child: Text(
+                'Rest of the deposit · ${_money.format(left / 100)}',
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+        ],
+        onChanged: _saving
+            ? null
+            : (v) {
+                if (v == null) return;
+                setState(() {
+                  if (v == '__left') {
+                    row.amount.text = (left / 100).toStringAsFixed(2);
+                    return;
+                  }
+                  row.type = v;
+                  final due = owed[v] ?? 0;
+                  // Never more than is left of the deposit.
+                  final use = left > 0 && left < due ? left : due;
+                  row.amount.text = (use / 100).toStringAsFixed(2);
+                });
+              },
       ),
     );
   }

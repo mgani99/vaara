@@ -44,6 +44,7 @@ class TransactionRepository {
     String? tenantId,
     String? note,
     bool isCash = false,
+    String? issueId,
   }) async {
     final ref = db.child(_path(orgId)).push();
 
@@ -69,6 +70,7 @@ class TransactionRepository {
       createdBy: createdBy,
       note: note,
       isCash: isCash,
+      issueId: issueId,
     );
 
     await ref.set(
@@ -76,6 +78,68 @@ class TransactionRepository {
     );
 
     return id;
+  }
+
+  // ==========================================================
+  // REPAIR LINKS
+  // ==========================================================
+
+  /// Every entry tied to one repair job (the auto entry and any cash / bank
+  /// entries a person linked).
+  Future<List<ReappTransaction>> forIssue({
+    required String orgId,
+    required String issueId,
+  }) async {
+    final snap = await db
+        .child(_path(orgId))
+        .orderByChild('issueId')
+        .equalTo(issueId)
+        .get();
+    if (!snap.exists) return [];
+    return [
+      for (final c in snap.children)
+        if (c.value is Map)
+          ReappTransaction.fromMap(Map<String, dynamic>.from(c.value as Map)),
+    ];
+  }
+
+  /// Points an entry at a repair job (null removes the link).
+  Future<void> setIssueId({
+    required String orgId,
+    required String transactionId,
+    required String? issueId,
+    String? kind,
+  }) =>
+      db
+          .child('${_path(orgId)}/$transactionId')
+          .update({'issueId': issueId, 'repairKind': issueId == null ? null : kind});
+
+  /// Live list of entries dated in [from, to).
+  Stream<List<ReappTransaction>> watchRange({
+    required String orgId,
+    required DateTime from,
+    required DateTime to,
+  }) {
+    return db
+        .child(_path(orgId))
+        .orderByChild('transactionDate')
+        .startAt(from.toIso8601String())
+        .endAt(to.subtract(const Duration(milliseconds: 1)).toIso8601String())
+        .onValue
+        .map((e) {
+      final v = e.snapshot.value;
+      final out = <ReappTransaction>[];
+      if (v is Map) {
+        for (final m in v.values) {
+          if (m is Map) {
+            try {
+              out.add(ReappTransaction.fromMap(Map<String, dynamic>.from(m)));
+            } catch (_) {}
+          }
+        }
+      }
+      return out;
+    });
   }
 
   // ==========================================================

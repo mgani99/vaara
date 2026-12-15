@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:flutter/foundation.dart';
 import 'package:firebase_database/firebase_database.dart';
 
@@ -124,7 +125,49 @@ class AppSession extends ChangeNotifier {
   /// A tenant's session holds only their own lease, unit, building and tenant
   /// record. Org-wide listeners are stopped for them, like for a contractor.
   bool get isTenantRole => _activeRole == 'tenant';
-  List<Map<String, dynamic>> get organizations => _organizations;
+  /// Portfolios in the order this user chose (new ones go last).
+  List<Map<String, dynamic>> get organizations {
+    if (_orgOrder.isEmpty) return _organizations;
+    int rank(Map<String, dynamic> o) {
+      final i = _orgOrder.indexOf('${o['orgId']}');
+      return i < 0 ? 1 << 20 : i;
+    }
+    final out = List<Map<String, dynamic>>.of(_organizations);
+    // List.sort is not stable, so tie-break on the original position.
+    final pos = {for (var i = 0; i < out.length; i++) out[i]: i};
+    out.sort((a, b) {
+      final c = rank(a).compareTo(rank(b));
+      return c != 0 ? c : pos[a]!.compareTo(pos[b]!);
+    });
+    return out;
+  }
+
+  List<String> _orgOrder = [];
+  String? _orgOrderFor;
+
+  String get _orgOrderKey => 'portfolioOrder_${_user?.userId}';
+
+  Future<void> _loadOrgOrder() async {
+    final u = _user?.userId.toString();
+    if (u == null || _orgOrderFor == u) return;
+    _orgOrderFor = u;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      _orgOrder = prefs.getStringList(_orgOrderKey) ?? [];
+      notifyListeners();
+    } catch (_) {}
+  }
+
+  /// Save the order of portfolio chips on the dashboard (this device).
+  Future<void> setOrgOrder(List<String> ids) async {
+    _orgOrder = List.of(ids);
+    _orgOrderFor = _user?.userId.toString();
+    notifyListeners();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setStringList(_orgOrderKey, _orgOrder);
+    } catch (_) {}
+  }
 
   Map<String, PropertyModel> get propertyCache => _propertyCache;
   Map<String, UnitModel> get unitCache => _unitCache;
@@ -137,6 +180,29 @@ class AppSession extends ChangeNotifier {
   // ============================================================
   // CACHE UPDATERS
   // ============================================================
+  /// Makes sure the organization's staff (owners, managers, contractors) are in
+  /// the cache, for pick-lists like the issue's Property manager. Re-reads them
+  /// when none is there, e.g. after the cache was trimmed or never filled.
+  Future<void> ensureStaffLoaded() async {
+    final orgId = activeOrgId;
+    if (orgId == null || isTenantRole) return;
+    final hasManager = _orgUsersCache.values
+        .any((u) => _managerRoles.any((r) => u.roles[r] == true));
+    if (hasManager && _orgUsersCache.length > 1) return;
+    try {
+      final users = await orgUserRepo.getUsersForOrg(orgId);
+      if (users.isEmpty) return;
+      for (final u in users) {
+        _orgUsersCache[u.userId] = u;
+        if (!_userCache.containsKey(u.userId)) {
+          final p = await orgUserRepo.getUserProfile(u.userId);
+          if (p != null) _userCache[u.userId] = p;
+        }
+      }
+      notifyListeners();
+    } catch (_) {}
+  }
+
   void updateOrgUserInCache(OrgUser orgUser) {
     _orgUsersCache[orgUser.userId] = orgUser;
     notifyListeners();
@@ -164,6 +230,7 @@ class AppSession extends ChangeNotifier {
 
   void setOrganizations(List<Map<String, dynamic>> orgs) {
     _organizations = orgs;
+    _loadOrgOrder();
     notifyListeners();
   }
 
@@ -184,6 +251,12 @@ class AppSession extends ChangeNotifier {
 
   void updatePaymentInCache(PaymentModel payment) {
     _paymentCache[payment.paymentId] = payment;
+    notifyListeners();
+  }
+
+  /// Forget the loaded monthly balances so the next screen reads fresh ones.
+  void clearLedgerCache() {
+    _ledgerMonthCache.clear();
     notifyListeners();
   }
 
@@ -558,6 +631,8 @@ class AppSession extends ChangeNotifier {
 
     clearOrgScopedData();
     _organizations = [];
+    _orgOrder = [];
+    _orgOrderFor = null;
 
     notifyListeners();
   }

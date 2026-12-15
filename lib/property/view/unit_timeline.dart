@@ -195,6 +195,7 @@ class UnitTimelineBuilder {
       final received = p.transactionType == 'credit';
       final isRent = p.paymentType.toLowerCase() == 'rent';
       if (!received && isRent) continue;
+      // (a rent credit is stored as 'credit' so it shows here, labelled below)
 
       // Payment dates are stored as UTC midnight-ish: read the UTC calendar
       // day, then use that day in local time so it never shifts.
@@ -207,7 +208,9 @@ class UnitTimelineBuilder {
         id: 'pay_${p.paymentId}',
         kind: TimelineKind.payment,
         startEpoch: day,
-        title: received
+        title: p.paymentType == 'Rent Credit'
+            ? '${money(p.amount)} rent credit'
+            : received
             ? '${money(p.amount)} received'
             : '${money(p.amount)} ${p.paymentType.toLowerCase()} charge',
         subtitle: [

@@ -1056,6 +1056,12 @@ class PaymentModel {
   final bool isDeleted;
   final String? deletedAt;
 
+  /// Rent credits only: why (Work performed, Concession, ...), the repair job
+  /// the work was for, and whether Finance entries were posted for it.
+  final String? creditReason;
+  final String? issueId;
+  final bool postedToFinance;
+
   PaymentModel({
     required this.paymentId,
     required this.orgId,
@@ -1075,6 +1081,9 @@ class PaymentModel {
     this.validToEpoch,
     this.isDeleted = false,
     this.deletedAt,
+    this.creditReason,
+    this.issueId,
+    this.postedToFinance = false,
   });
 
   Map<String, dynamic> toMap() {
@@ -1097,6 +1106,9 @@ class PaymentModel {
       "validToEpoch": validToEpoch,
       "isDeleted": isDeleted,
       "deletedAt": deletedAt,
+      "creditReason": creditReason,
+      "issueId": issueId,
+      "postedToFinance": postedToFinance ? true : null,
     };
   }
 
@@ -1120,6 +1132,9 @@ class PaymentModel {
       validToEpoch: map["validToEpoch"],
       isDeleted: map["isDeleted"] == true,
       deletedAt: map["deletedAt"],
+      creditReason: map["creditReason"],
+      issueId: map["issueId"],
+      postedToFinance: map["postedToFinance"] == true,
     );
   }
 
@@ -1142,6 +1157,9 @@ class PaymentModel {
     int? validToEpoch,
     bool? isDeleted,
     String? deletedAt,
+    String? creditReason,
+    String? issueId,
+    bool? postedToFinance,
   }) {
     return PaymentModel(
       paymentId: paymentId ?? this.paymentId,
@@ -1162,6 +1180,9 @@ class PaymentModel {
       validToEpoch: validToEpoch ?? this.validToEpoch,
       isDeleted: isDeleted ?? this.isDeleted,
       deletedAt: deletedAt ?? this.deletedAt,
+      creditReason: creditReason ?? this.creditReason,
+      issueId: issueId ?? this.issueId,
+      postedToFinance: postedToFinance ?? this.postedToFinance,
     );
   }
 }
@@ -1309,11 +1330,19 @@ class MonthlyLedgerModel {
   /// Epoch timestamp when this ledger snapshot was generated
   final int generatedAtEpoch;
 
+  /// Security deposit still owed by the tenant (deposit charges minus deposit
+  /// money received), carried month to month. Kept apart from the rent
+  /// balance because a deposit is held, not income.
+  final double depositBeginning;
+  final double depositEnding;
+
   /// Soft delete flags (consistent with other models)
   final bool isDeleted;
   final String? deletedAt;
 
   MonthlyLedgerModel({
+    this.depositBeginning = 0,
+    this.depositEnding = 0,
     required this.ledgerId,
     required this.orgId,
     required this.unitId,
@@ -1347,6 +1376,8 @@ class MonthlyLedgerModel {
       "credits": credits,
       "endingBalance": endingBalance,
       "generatedAtEpoch": generatedAtEpoch,
+      "depositBeginning": depositBeginning,
+      "depositEnding": depositEnding,
       "isDeleted": isDeleted,
       "deletedAt": deletedAt,
     };
@@ -1375,6 +1406,8 @@ class MonthlyLedgerModel {
       credits: parseDouble(map["credits"]),
       endingBalance: parseDouble(map["endingBalance"]),
       generatedAtEpoch: map["generatedAtEpoch"] ?? 0,
+      depositBeginning: parseDouble(map["depositBeginning"]),
+      depositEnding: parseDouble(map["depositEnding"]),
       isDeleted: map["isDeleted"] == true,
       deletedAt: map["deletedAt"],
     );
@@ -1843,6 +1876,17 @@ class ReappTransaction {
   /// Cash entry typed in by the user. Never reconciled with the bank.
   final bool isCash;
 
+  /// The repair job (orgs/{org}/Issues) this money paid for, if any.
+  final String? issueId;
+
+  /// True for the entry the app posts itself when a repair job is marked
+  /// paid and no cash / bank entry is linked to it yet.
+  final bool autoFromIssue;
+
+  /// 'materials' = the owner bought materials for the linked job (not a
+  /// payment to the contractor). null = a payment toward the job.
+  final String? repairKind;
+
   ReappTransaction({
     required this.id,
     required this.amount,
@@ -1864,6 +1908,9 @@ class ReappTransaction {
     this.reviewReason,
     this.note,
     this.isCash = false,
+    this.issueId,
+    this.autoFromIssue = false,
+    this.repairKind,
   });
 
   /// A copy pointing at the posted bank transaction (used right after a
@@ -1894,6 +1941,9 @@ class ReappTransaction {
         reviewReason: reviewReason ?? this.reviewReason,
         note: note,
         isCash: isCash,
+        issueId: issueId,
+        autoFromIssue: autoFromIssue,
+        repairKind: repairKind,
       );
 
   factory ReappTransaction.fromMap(
@@ -1975,6 +2025,13 @@ class ReappTransaction {
           ? null
           : map['note'].toString(),
       isCash: map['isCash'] == true,
+      issueId: (map['issueId'] ?? '').toString().isEmpty
+          ? null
+          : map['issueId'].toString(),
+      autoFromIssue: map['autoFromIssue'] == true,
+      repairKind: (map['repairKind'] ?? '').toString().isEmpty
+          ? null
+          : map['repairKind'].toString(),
     );
   }
 
@@ -2005,6 +2062,9 @@ class ReappTransaction {
       'reviewReason': reviewReason,
       'note': note,
       'isCash': isCash ? true : null,
+      'issueId': issueId,
+      'autoFromIssue': autoFromIssue ? true : null,
+      'repairKind': repairKind,
     };
   }
 }

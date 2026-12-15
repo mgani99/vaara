@@ -186,7 +186,9 @@ class _PaymentDashboardPageState extends State<PaymentDashboardPage> {
     // Same rule as the tenant's payment history: every charge and payment
     // counts; memo entries (Security Deposit) never touch the balance.
     if (p.paymentType == "Security Deposit" || !_inSelectedMonth(p)) return;
-    if (p.transactionType == "debit") {
+    if (p.paymentType == "Rent Credit") {
+      row.charged -= p.amount; // a credit lowers what is due; it is not cash
+    } else if (p.transactionType == "debit") {
       row.charged += p.amount;
     } else {
       row.received += p.amount;

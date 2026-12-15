@@ -2,7 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:my_app/finance/controller/transaction_category_controller.dart';
 import 'package:my_app/finance/domain/categorizer_status.dart';
-import 'package:my_app/finance/domain/finance_classification.dart';
 import 'package:my_app/finance/domain/month_status.dart';
 import 'package:my_app/finance/domain/financial_dashboard_summary.dart';
 import 'package:my_app/finance/model/financial_repository.dart';
@@ -11,18 +10,16 @@ import 'package:my_app/finance/model/categorizer_status_repository.dart';
 import 'package:my_app/finance/model/month_status_repository.dart';
 import 'package:my_app/finance/model/suggestion_repository.dart';
 import 'package:my_app/finance/view/link_bank_card.dart';
-import 'package:my_app/finance/view/month_backlog_banner.dart';
 import 'package:my_app/finance/view/remove_month_data_dialog.dart';
 import 'package:my_app/finance/domain/bank_overview.dart';
-import 'package:my_app/finance/view/account_filter.dart';
 import 'package:my_app/finance/view/ai_learning_button.dart';
 import 'package:my_app/finance/view/banking_tab.dart';
-import 'package:my_app/finance/view/categorization_progress_card.dart';
 import 'package:my_app/finance/view/retrain_dialog.dart';
 import 'package:my_app/finance/model/transaction_repository.dart';
 import 'package:my_app/finance/service/transaction_categorization_service.dart';
 import 'package:my_app/payments/service/payment_service.dart';
-import 'package:my_app/finance/view/bucket_transactions_page.dart';
+import 'package:my_app/finance/view/all_accounts_page.dart';
+import 'package:my_app/finance/view/finance_overview.dart';
 import 'package:my_app/finance/view/cash_entry_sheet.dart';
 import 'package:my_app/finance/view/expense_report_page.dart';
 import 'package:my_app/finance/view/off_bank_page.dart';
@@ -37,6 +34,7 @@ import 'package:provider/provider.dart';
 
 import '../../banktransaction/view/transaction_view_page.dart';
 import 'package:my_app/theme/brand_header.dart';
+import 'package:my_app/theme/menu_row.dart';
 
 // FinancialDashboardSummary now lives in finance/domain only. Re-exported so
 // existing imports of this page (e.g. LinkedBankRepository) keep working.
@@ -114,25 +112,6 @@ class _FinancialDashboardPageState extends State<FinancialDashboardPage> {
         _banksLoaded = true;
       });
     } catch (_) {}
-  }
-
-  Future<void> _pickAccountFilter() async {
-    await _loadBankItems(); // accounts may have changed in the Banking tab
-    if (!mounted) return;
-    final valid = filterableAccounts(_bankItems).map((a) => a.accountId).toSet();
-    final current = _accountFilter?.intersection(valid);
-    final pick = await pickAccounts(
-      context,
-      _bankItems,
-      current == null || current.isEmpty ? null : current,
-    );
-    if (pick == null || !mounted) return;
-    setState(() {
-      _accountFilter = pick.ids;
-      loadingSummary = true;
-      loadError = null;
-    });
-    _loadDashboard();
   }
 
   @override
@@ -218,34 +197,6 @@ class _FinancialDashboardPageState extends State<FinancialDashboardPage> {
     });
   }
 
-  void _openMonth(DateTime month) {
-    setState(() {
-      selectedMonth = DateTime(month.year, month.month, 1);
-      loadingSummary = true;
-      loadError = null;
-    });
-    _loadDashboard();
-  }
-
-  /// Other months with uncategorized bank transactions, oldest first.
-  List<MonthStatus> get _backlog {
-    final here = MonthStatus.keyOf(selectedMonth);
-    final list = _months.entries
-        .where((e) => e.key != here && e.value.needsAttention)
-        .map((e) => e.value)
-        .toList()
-      ..sort((a, b) => a.month.compareTo(b.month));
-    return list;
-  }
-
-  /// Months where more data arrived since this person last looked.
-  Set<String> get _fresh => {
-        for (final m in _backlog)
-          if (m.newestDownload.isNotEmpty &&
-              m.newestDownload.compareTo(_seen[MonthStatus.keyOf(m.month)] ?? '') > 0)
-            MonthStatus.keyOf(m.month),
-      };
-
   /// How much the AI has learned. Never blocks or breaks the dashboard.
   Future<void> _loadStatus(String orgId, int token) async {
     final status = await _statusRepo.fetch(orgId);
@@ -291,9 +242,48 @@ class _FinancialDashboardPageState extends State<FinancialDashboardPage> {
     _loadDashboard(force: true);
   }
 
+  /// One account's month, loaded without touching what the overview shows.
+  Future<FinancialDashboardSummary?> _loadAccountMonth(
+      DateTime month, Set<String> accountIds,
+      {bool force = false}) async {
+    final orgId = context.read<AppSession>().activeOrgId;
+    if (orgId == null) return null;
+    return _financialRepo.buildFinancialDashboardSummary(
+      orgId: orgId,
+      month: month,
+      force: force,
+      accountIds: accountIds,
+    );
+  }
+
+  /// Every linked account and Cash, each opening its own activity.
+  Future<void> _openAllAccounts() async {
+    await _loadBankItems(); // accounts may have changed in the Banking tab
+    if (!mounted) return;
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => AllAccountsPage(
+          banks: _bankItems,
+          month: selectedMonth,
+          categories: _categories,
+          loadBankMonth: _loadAccountMonth,
+          onManageBanks: () => _openBanking(),
+        ),
+      ),
+    );
+    if (!mounted) return;
+    _loadDashboard(force: true); // something may have been categorized
+  }
+
   void _goToThisMonth() {
     final now = DateTime.now();
-    _openMonth(DateTime(now.year, now.month, 1));
+    setState(() {
+      selectedMonth = DateTime(now.year, now.month, 1);
+      loadingSummary = true;
+      loadError = null;
+    });
+    _loadDashboard();
   }
 
   bool get _isCurrentMonth {
@@ -480,36 +470,25 @@ class _FinancialDashboardPageState extends State<FinancialDashboardPage> {
       summary: s,
       month: selectedMonth,
       categories: _categories,
-      status: _status,
-      onRetrain: _retrain,
-      backlog: _backlog,
-      freshMonths: _fresh,
-      onOpenMonth: _openMonth,
+      onExpenseReport: _openExpenseReport,
+      onAllAccounts: _openAllAccounts,
       reload: _loadDashboard,
       onRefresh: () async {
         await _loadDashboard(force: true); // pull to refresh skips the cache
       },
     );
 
-    // The filter only matters with more than one account.
-    if (filterableAccounts(_bankItems).length < 2) return tab;
-    return Column(
-      children: [
-        AccountFilterBar(
-          banks: _bankItems,
-          selected: _accountFilter,
-          onTap: _pickAccountFilter,
-        ),
-        Expanded(child: tab),
-      ],
-    );
+    return tab;
   }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       backgroundColor: const Color(0xfff5f7fa),
-      floatingActionButton: (summary == null || loadingSummary || loadError != null)
+      floatingActionButton: (summary == null ||
+              loadingSummary ||
+              loadError != null ||
+              (_banksLoaded && _bankItems.isEmpty))
           ? null
           : AiLearningButton(status: _status, onTrain: _retrain),
       body: Column(
@@ -616,11 +595,6 @@ class _FinancialHeader extends StatelessWidget {
               icon: Icon(isSearching ? Icons.clear : Icons.search, size: 22),
               onPressed: onSearchToggle,
             ),
-            IconButton(
-              tooltip: 'Add cash income or expense',
-              icon: const Icon(Icons.add_circle_outline, size: 22),
-              onPressed: onAddCash,
-            ),
             PopupMenuButton<String>(
               icon: const Icon(Icons.more_vert),
               onSelected: (value) {
@@ -638,12 +612,6 @@ class _FinancialHeader extends StatelessWidget {
                           builder: (_) => const ContractorPaymentsPage()),
                     );
                     break;
-                  case 'repairDeposits':
-                    onRepairDeposits();
-                    break;
-                  case 'relinkDeposits':
-                    onRelinkDeposits();
-                    break;
                   case 'banking':
                     onOpenBanking();
                     break;
@@ -660,25 +628,28 @@ class _FinancialHeader extends StatelessWidget {
               },
               itemBuilder: (context) => const [
                 PopupMenuItem(
-                    value: 'expenseReport', child: Text('Expense report')),
+                    value: 'banking',
+                    child: MenuRow(Icons.account_balance_outlined, 'Bank accounts')),
                 PopupMenuItem(
-                    value: 'offBank', child: Text('Cash & not on bank')),
+                    value: 'offBank',
+                    child: MenuRow(Icons.payments_outlined, 'Cash & not on bank')),
                 PopupMenuItem(
-                    value: 'report1099', child: Text('1099 contractor report')),
-                PopupMenuItem(value: 'banking', child: Text('Bank accounts')),
+                    value: 'expenseReport',
+                    child: MenuRow(Icons.bar_chart_outlined, 'Expense report')),
                 PopupMenuItem(
-                    value: 'manageCategories', child: Text('Manage categories')),
+                    value: 'report1099',
+                    child: MenuRow(Icons.description_outlined, '1099 contractor report')),
+                PopupMenuItem(
+                    value: 'manageCategories',
+                    child: MenuRow(Icons.category_outlined, 'Manage categories')),
                 PopupMenuDivider(),
-                PopupMenuItem(value: 'retrain', child: Text('Retrain categorizer')),
+                PopupMenuItem(
+                    value: 'retrain',
+                    child: MenuRow(Icons.auto_awesome_outlined, 'Retrain categorizer')),
                 PopupMenuItem(
                     value: 'removeMonth',
-                    child: Text('Remove bank data for this month')),
-                PopupMenuItem(
-                    value: 'relinkDeposits',
-                    child: Text('Re-link deposits to tenant payments')),
-                PopupMenuItem(
-                    value: 'repairDeposits',
-                    child: Text('Fix deposits saved as charges')),
+                    child: MenuRow(Icons.delete_outline, 'Remove bank data for this month',
+                        danger: true)),
               ],
             ),
           ],
@@ -753,327 +724,6 @@ class _FinancialHeader extends StatelessWidget {
       ),
         ),
       ],
-    );
-  }
-}
-
-class FinancialOverviewTab extends StatelessWidget {
-  final FinancialDashboardSummary summary;
-  final DateTime month;
-  final TransactionCategoryController categories;
-  final CategorizerStatus? status;
-  final VoidCallback? onRetrain;
-  final List<MonthStatus> backlog;
-  final Set<String> freshMonths;
-  final void Function(DateTime month)? onOpenMonth;
-  final Future<FinancialDashboardSummary?> Function() reload;
-  final Future<void> Function() onRefresh;
-
-  const FinancialOverviewTab({
-    super.key,
-    required this.summary,
-    required this.month,
-    required this.categories,
-    this.status,
-    this.onRetrain,
-    this.backlog = const [],
-    this.freshMonths = const {},
-    this.onOpenMonth,
-    required this.reload,
-    required this.onRefresh,
-  });
-
-  void _open(
-    BuildContext context,
-    FinanceBucket bucket,
-    BucketFilter filter,
-  ) {
-    Navigator.push(
-      context,
-      MaterialPageRoute(
-        builder: (_) => BucketTransactionsPage(
-          bucket: bucket,
-          month: month,
-          transactions: summary.transactionsFor(bucket),
-          initialFilter: filter,
-          categories: categories,
-          reload: reload,
-        ),
-      ),
-    );
-  }
-
-  Widget _section(
-    BuildContext context, {
-    required FinanceBucket bucket,
-    required Color color,
-    required double categorized,
-    required double uncategorized,
-    required int uncategorizedCount,
-    String? subtitle,
-    bool showUncategorized = true,
-    bool showProgress = false,
-  }) {
-    // Suggested items are uncategorized too; show them on their own row.
-    final reviewCount = summary.reviewCount(bucket);
-    final reviewAmount = summary.reviewAmount(bucket);
-
-    return FinancialCategorySection(
-      title: bucket.label,
-      total: categorized + uncategorized,
-      categorizedAmount: categorized,
-      categorizedCount: summary.categorizedBankCount(bucket),
-      uncategorizedAmount: uncategorized - reviewAmount,
-      uncategorizedCount: uncategorizedCount - reviewCount,
-      reviewAmount: reviewAmount,
-      reviewCount: reviewCount,
-      color: color,
-      subtitle: subtitle,
-      // Debt and Excluded come out of what would be uncategorized income /
-      // expense, so they only show an Uncategorized row when something is
-      // waiting there.
-      showUncategorized: showUncategorized || uncategorizedCount > 0,
-      showProgress: showProgress,
-      onTap: () => _open(
-        context,
-        bucket,
-        reviewCount > 0
-            ? BucketFilter.review
-            : (showUncategorized
-                ? BucketFilter.uncategorized
-                : BucketFilter.categorized),
-      ),
-      onCategorizedTap: () =>
-          _open(context, bucket, BucketFilter.categorized),
-      onUncategorizedTap: () =>
-          _open(context, bucket, BucketFilter.uncategorized),
-      onReviewTap: () => _open(context, bucket, BucketFilter.review),
-    );
-  }
-
-  static String _money(double v) =>
-      NumberFormat.currency(symbol: '\$', decimalDigits: 0).format(v);
-
-  Widget _unmatchedBanner(BuildContext context) {
-    final money = NumberFormat.currency(symbol: '\$');
-    final n = summary.unmatchedRecords.length;
-    return Material(
-      color: Colors.orange.shade50,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(8),
-        side: BorderSide(color: Colors.orange.shade300),
-      ),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(8),
-        onTap: () => _reviewUnmatched(context),
-        child: Padding(
-          padding: const EdgeInsets.all(12),
-          child: Row(
-            children: [
-              Icon(Icons.link_off, color: Colors.orange.shade800),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Text(
-                  '$n saved categor${n == 1 ? 'y' : 'ies'} '
-                  '(${money.format(summary.unmatchedAmount)}) no longer '
-                  '${n == 1 ? 'matches' : 'match'} a bank transaction this '
-                  'month, so ${n == 1 ? 'it is' : 'they are'} left out of the '
-                  'totals. Tap to review.',
-                  style: TextStyle(color: Colors.orange.shade900),
-                ),
-              ),
-              const Icon(Icons.chevron_right),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  Future<void> _reviewUnmatched(BuildContext context) async {
-    final session = context.read<AppSession>();
-    final service = TransactionCategorizationService(
-      session: session,
-      payments: context.read<PaymentService>(),
-      transactions: TransactionRepository(),
-    );
-    final money = NumberFormat.currency(symbol: '\$');
-    final dateFmt = DateFormat('MMM d, yyyy');
-
-    final toRemove = await showDialog<ReappTransaction>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Unmatched categories'),
-        content: SizedBox(
-          width: double.maxFinite,
-          child: ListView(
-            shrinkWrap: true,
-            children: [
-              const Text(
-                'These were saved from a bank transaction that is not in this '
-                'month’s bank list any more (for example it was pending and '
-                'posted under a new id). Remove one, then categorize the '
-                'current bank transaction again.',
-              ),
-              const SizedBox(height: 8),
-              for (final r in summary.unmatchedRecords)
-                ListTile(
-                  dense: true,
-                  contentPadding: EdgeInsets.zero,
-                  title: Text('${r.category} · ${money.format(r.amount)}'),
-                  subtitle: Text(dateFmt.format(r.transactionDate)),
-                  trailing: TextButton(
-                    onPressed: () => Navigator.pop(ctx, r),
-                    child: const Text('Remove'),
-                  ),
-                ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Close'),
-          ),
-        ],
-      ),
-    );
-    if (toRemove == null) return;
-
-    try {
-      await service.removeRecord(toRemove);
-      await reload();
-    } catch (e) {
-      if (!context.mounted) return;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('Could not remove: $e')));
-    }
-  }
-
-  /// Debt service and excluded money are rarely needed, so they share one
-  /// compact card instead of two full ones.
-  Widget _otherCard(BuildContext context) {
-    final debtTotal = summary.debtCategorized + summary.debtUncategorized;
-    Widget row(String label, String detail, double amount, Color color,
-        VoidCallback onTap) {
-      return InkWell(
-        onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-          child: Row(
-            children: [
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(label,
-                        style: const TextStyle(
-                            fontSize: 14, fontWeight: FontWeight.w700)),
-                    if (detail.isNotEmpty)
-                      Text(detail,
-                          style: TextStyle(
-                              fontSize: 12, color: Colors.grey.shade600)),
-                  ],
-                ),
-              ),
-              Text(_money(amount),
-                  style: TextStyle(fontWeight: FontWeight.w700, color: color)),
-              const SizedBox(width: 6),
-              Icon(Icons.chevron_right, size: 18, color: Colors.grey.shade600),
-            ],
-          ),
-        ),
-      );
-    }
-
-    return Material(
-      color: Colors.white,
-      clipBehavior: Clip.antiAlias,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(8),
-        side: BorderSide(color: Colors.grey.shade300),
-      ),
-      child: Column(
-        children: [
-          row(
-            'Debt service',
-            'Loan payments and interest',
-            debtTotal,
-            Colors.orange,
-            () => _open(context, FinanceBucket.debt, BucketFilter.categorized),
-          ),
-          const Divider(height: 1),
-          row(
-            'Excluded',
-            'Not in profit & loss · In ${_money(summary.excludedIn)} · '
-                'Out ${_money(summary.excludedOut)}',
-            summary.excludedCategorized,
-            Colors.blueGrey,
-            () => _open(
-                context, FinanceBucket.excluded, BucketFilter.categorized),
-          ),
-        ],
-      ),
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return RefreshIndicator(
-      onRefresh: onRefresh,
-      child: ListView(
-        physics: const AlwaysScrollableScrollPhysics(),
-        // Room at the bottom so the round AI button never covers a row.
-        padding: const EdgeInsets.fromLTRB(16, 16, 16, 88),
-        children: [
-          if (summary.unmatchedRecords.isNotEmpty) ...[
-            _unmatchedBanner(context),
-            const SizedBox(height: 12),
-          ],
-          if (backlog.isNotEmpty && onOpenMonth != null) ...[
-            MonthBacklogBanner(
-              months: backlog,
-              fresh: freshMonths,
-              onOpen: onOpenMonth!,
-            ),
-            const SizedBox(height: 12),
-          ],
-          CategorizationProgressCard(
-            summary: summary,
-            onReview: () {
-              final b = [
-                FinanceBucket.income,
-                FinanceBucket.expense,
-                FinanceBucket.debt,
-              ].firstWhere(
-                (b) => summary.reviewCount(b) > 0,
-                orElse: () => FinanceBucket.expense,
-              );
-              _open(context, b, BucketFilter.review);
-            },
-          ),
-          const SizedBox(height: 12),
-          _section(
-            context,
-            bucket: FinanceBucket.income,
-            color: Colors.green,
-            categorized: summary.incomeCategorized,
-            uncategorized: summary.incomeUncategorized,
-            uncategorizedCount: summary.incomeUncategorizedCount,
-          ),
-          const SizedBox(height: 12),
-          _section(
-            context,
-            bucket: FinanceBucket.expense,
-            color: Colors.red,
-            categorized: summary.expenseCategorized,
-            uncategorized: summary.expenseUncategorized,
-            uncategorizedCount: summary.expenseUncategorizedCount,
-          ),
-          const SizedBox(height: 12),
-          _otherCard(context),
-        ],
-      ),
     );
   }
 }

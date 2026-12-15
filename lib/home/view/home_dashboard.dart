@@ -1,3 +1,4 @@
+import 'package:my_app/home/view/portfolio_chip_badges.dart';
 import 'package:flutter/material.dart';
 import 'package:my_app/theme/org_badge.dart';
 import 'package:flutter/services.dart';
@@ -30,6 +31,7 @@ import 'package:my_app/reminders/domain/reminder_models.dart';
 import 'package:my_app/reminders/view/reminders_page.dart';
 import 'package:my_app/tasks/controller/tasks_controller.dart';
 import 'package:my_app/tasks/view/tasks_page.dart';
+import 'package:my_app/vacancy/view/vacant_units_page.dart';
 
 class HomeDashboard extends StatefulWidget {
   const HomeDashboard({super.key});
@@ -66,8 +68,8 @@ class _HomeDashboardState extends State<HomeDashboard> {
   }
 
   void _goVacant() {
-    PropertyDashboard.vacantOnlyRequest.value = true;
-    _goTab('Properties');
+    Navigator.push(context,
+        MaterialPageRoute(builder: (_) => const VacantUnitsPage()));
   }
 
   void _openExpenseYear() {
@@ -111,7 +113,7 @@ class _HomeDashboardState extends State<HomeDashboard> {
       case ReminderTarget.finance:
         _goTab('Finance');
       case ReminderTarget.issues:
-        _goTab('Maintenance');
+        _goTab('Repair');
     }
   }
 
@@ -522,7 +524,7 @@ class _HomeDashboardState extends State<HomeDashboard> {
                 const SigningInboxBanner(),
                 _label('PORTFOLIOS'),
                 const SizedBox(height: 10),
-                _portfolios(context, session),
+                _portfolios(context, session, attention),
                 const SizedBox(height: 24),
                 Row(
                   children: [
@@ -566,13 +568,13 @@ class _HomeDashboardState extends State<HomeDashboard> {
                 if (const {'landlord', 'manager', 'property_manager'}
                     .contains(session.activeRole)) ...[
                   const SizedBox(height: 12),
-                  MaintenanceCard(orgId: session.activeOrgId!),
-                  LegalCasesCard(orgId: session.activeOrgId!),
-                  const SizedBox(height: 12),
                   ExpenseOutliersCard(
                     orgId: session.activeOrgId!,
                     onSeeAll: _openExpenseMonth,
                   ),
+                  const SizedBox(height: 12),
+                  MaintenanceCard(orgId: session.activeOrgId!),
+                  LegalCasesCard(orgId: session.activeOrgId!),
                 ],
                   ],
                 ),
@@ -671,7 +673,8 @@ class _HomeDashboardState extends State<HomeDashboard> {
   // ------------------------------------------------------------
   // PORTFOLIOS
   // ------------------------------------------------------------
-  Widget _portfolios(BuildContext context, AppSession session) {
+  Widget _portfolios(BuildContext context, AppSession session,
+      List<SystemReminder> attention) {
     return SizedBox(
       height: 34,
       child: ListView(
@@ -695,7 +698,7 @@ class _HomeDashboardState extends State<HomeDashboard> {
                   customBorder: const StadiumBorder(),
                   onTap: () => _switchOrg(session, '$orgId', name),
                   child: Padding(
-                    padding: const EdgeInsets.only(left: 12, right: 2),
+                    padding: const EdgeInsets.only(left: 12, right: 0),
                     child: Row(
                       children: [
                         _switchingTo == orgId
@@ -727,33 +730,13 @@ class _HomeDashboardState extends State<HomeDashboard> {
                             ),
                           ),
                         ),
-                        IconButton(
-                          tooltip: 'Portfolio settings',
-                          visualDensity: VisualDensity.compact,
-                          padding: EdgeInsets.zero,
-                          constraints: const BoxConstraints.tightFor(
-                              width: 30, height: 30),
-                          iconSize: 15,
-                          color: selected ? Colors.white70 : AppColors.muted,
-                          icon: const Icon(Icons.settings_outlined),
-                          onPressed: () {
-                            Navigator.pushNamed(
-                              context,
-                              portfolioDetailsRoute,
-                              arguments: orgId,
-                            ).then((_) async {
-                              if (!mounted) return;
-                              final repo = context.read<PortfolioRepository>();
-                              await session.loadOrgScopedData();
-                              final updated = await repo.getPortfolio(orgId);
-                              if (updated != null) {
-                                session.updateOrganizationName(
-                                    orgId, updated.name);
-                                session.setActiveOrgName(updated.name);
-                              }
-                            });
-                          },
-                        ),
+                        if (session.user != null && !selected)
+                          PortfolioChipBadges(
+                            orgId: '$orgId',
+                            userId: session.user!.userId.toString(),
+                          )
+                        else
+                          const SizedBox(width: 4),
                       ],
                     ),
                   ),
@@ -935,13 +918,18 @@ class _HomeDashboardState extends State<HomeDashboard> {
       var expected = ledger['${unit.unitId}_$tenantId']?.endingBalance ?? 0.0;
       var received = 0.0;
       for (final p in _rentPayments ?? session.paymentCache.values) {
-        if (p.unitId != unit.unitId || p.paymentType != 'Rent') continue;
+        final isCr = p.paymentType == 'Rent Credit';
+        if (p.unitId != unit.unitId || (p.paymentType != 'Rent' && !isCr)) continue;
         if (p.isDeleted || p.status == 'void' || p.status == 'deleted') continue;
         final eff = DateTime.fromMillisecondsSinceEpoch(
           p.effectiveDateEpoch,
           isUtc: true,
         );
         if (eff.year != now.year || eff.month != now.month) continue;
+        if (isCr) {
+          expected -= p.amount; // a credit lowers what is owed; not cash received
+          continue;
+        }
         if (p.transactionType == 'debit') expected += p.amount;
         if (p.transactionType == 'credit') received += p.amount;
       }

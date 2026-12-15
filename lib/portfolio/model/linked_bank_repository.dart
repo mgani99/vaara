@@ -214,6 +214,7 @@ class LinkedBankRepository {
                 ? DateTime.tryParse('${(a.value['balance'] as Map)['asOf'] ?? ''}')?.toLocal()
                 : null,
             hidden: a.value['hidden'] == true,
+            statement: CardStatement.fromMap(a.value['liabilities']),
           ),
       ]..sort((a, b) => a.name.compareTo(b.name));
 
